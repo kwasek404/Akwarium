@@ -492,8 +492,10 @@ public:
         long countdown = lighting.getSecondsToNextPhase();
         int cH = countdown / 3600;
         int cM = (countdown % 3600) / 60;
-        snprintf(buffer, sizeof(buffer), "%02d:%02d %3dW %02d:%02d",
-                 hour(t), minute(t), w, cH, cM);
+        // '*' flags a clock that was never verified against the RTC
+        char timeMarker = time.bootQuorumReached ? ' ' : '*';
+        snprintf(buffer, sizeof(buffer), "%02d:%02d%c%3dW %02d:%02d",
+                 hour(t), minute(t), timeMarker, w, cH, cM);
         display.print(0, 0, buffer);
 
         // --- Line 2: Phase Name and Ballasts ---

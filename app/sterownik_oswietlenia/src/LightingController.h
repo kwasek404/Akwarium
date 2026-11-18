@@ -6,12 +6,10 @@
 #include "Settings.h"
 #include "Schedule.h"
 
-class TimeController;
-
 class LightingController {
 public:
     LightingController();
-    void begin(TimeController& tc);
+    void begin();
     void update(time_t now, const Settings& settings);
 
     float       getCurrentPowerPercent() const;
@@ -77,7 +75,6 @@ private:
     long        cachedStartSeconds = 0;
     long        cachedStopSeconds = 0;
 
-    TimeController* timeCtrl = nullptr;
     unsigned long stabilityWindowStart = 0;
 
     bool          softStartActive = false;

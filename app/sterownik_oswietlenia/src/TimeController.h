@@ -3,7 +3,6 @@
 
 #include <virtuabotixRTC.h>
 #include <TimeLib.h>
-#include "Constants.h"
 #include "Settings.h"
 #include "Timezones.h"
 
@@ -14,14 +13,6 @@ public:
     uint8_t bootValidCount = 0;
     uint8_t bootQuorumSize = 0;
     bool bootQuorumReached = false;
-    uint16_t runtimeBadReads = 0;
-
-    void suppressReads(unsigned long durationMs) {
-        unsigned long until = millis() + durationMs;
-        if (until > suppressUntil) {
-            suppressUntil = until;
-        }
-    }
 
     void begin() {
         rtc.begin();
@@ -47,28 +38,16 @@ public:
     }
 
     time_t nowUTC() {
+        // The RTC bus stays silent outside boot and explicit time-set. The
+        // ATmega clock extrapolates in 1s increments, keeping the millis
+        // delta small so the 49.7-day millis wrap-around is harmless.
         unsigned long now = millis();
-
-        bool suppressed = (suppressUntil != 0 && now < suppressUntil);
-        if (suppressed) {
-            return lastKnownGoodTime + (now - lastSyncMillis) / 1000;
+        unsigned long delta = now - lastSyncMillis;
+        if (delta >= 1000) {
+            lastKnownGoodTime += delta / 1000;
+            lastSyncMillis += (delta / 1000) * 1000;
         }
-        suppressUntil = 0;
-
-        if (now - lastSyncMillis < RTC_SYNC_INTERVAL_MS) {
-            return lastKnownGoodTime + (now - lastSyncMillis) / 1000;
-        }
-
-        time_t rawTime = getRawRtcTime();
-
-        if (isTimeValid(rawTime)) {
-            lastKnownGoodTime = rawTime;
-            lastSyncMillis = now;
-            return rawTime;
-        }
-
-        runtimeBadReads++;
-        return lastKnownGoodTime + (now - lastSyncMillis) / 1000;
+        return lastKnownGoodTime;
     }
 
     time_t toLocal(time_t utc, const Settings& settings) {
@@ -78,28 +57,9 @@ public:
         return utc;
     }
 
-    void setTime(int year, int month, int day, int hour, int minute, int second, const Settings& settings) {
-        tmElements_t tm;
-        tm.Year = year - 1970;
-        tm.Month = month;
-        tm.Day = day;
-        tm.Hour = hour;
-        tm.Minute = minute;
-        tm.Second = second;
-        time_t localTime = makeTime(tm);
-
-        time_t utcTime = (settings.timezone == TZ_WARSAW) ? warsawTZ.toUTC(localTime) : localTime;
-
-        rtc.setDS1302Time(::second(utcTime), ::minute(utcTime), ::hour(utcTime), 0, ::day(utcTime), ::month(utcTime), ::year(utcTime));
-
-        lastKnownGoodTime = utcTime;
-        lastSyncMillis = millis();
-    }
-
     void beginTimeEdit(const Settings& settings) {
         editBaseTime = toLocal(nowUTC(), settings);
         editOffset = 0;
-        editing = true;
     }
 
     void adjustEditOffset(long adjustment) {
@@ -114,26 +74,37 @@ public:
         time_t localTime = editBaseTime + editOffset;
         time_t utcTime = (settings.timezone == TZ_WARSAW) ? warsawTZ.toUTC(localTime) : localTime;
         rtc.setDS1302Time(::second(utcTime), ::minute(utcTime), ::hour(utcTime), 0, ::day(utcTime), ::month(utcTime), ::year(utcTime));
-        lastKnownGoodTime = utcTime;
+
+        // Verify the write landed; one retry, then fall back to the requested
+        // value and leave bootQuorumReached false so the UI keeps warning.
+        time_t readBack = getRawRtcTime();
+        long diff = (long)(readBack - utcTime);
+        if (diff < 0) diff = -diff;
+        if (!isTimeValid(readBack) || diff > 2) {
+            rtc.setDS1302Time(::second(utcTime), ::minute(utcTime), ::hour(utcTime), 0, ::day(utcTime), ::month(utcTime), ::year(utcTime));
+            readBack = getRawRtcTime();
+            diff = (long)(readBack - utcTime);
+            if (diff < 0) diff = -diff;
+        }
+
+        if (isTimeValid(readBack) && diff <= 2) {
+            lastKnownGoodTime = readBack;
+            bootQuorumReached = true;
+        } else {
+            lastKnownGoodTime = utcTime;
+            bootQuorumReached = false;
+        }
+
         lastSyncMillis = millis();
-        editing = false;
     }
-
-    void cancelTimeEdit() {
-        editing = false;
-    }
-
-    bool isEditing() const { return editing; }
 
 private:
-    bool editing = false;
     time_t editBaseTime = 0;
     long editOffset = 0;
 
     virtuabotixRTC rtc;
     time_t lastKnownGoodTime = 0;
     unsigned long lastSyncMillis = 0;
-    unsigned long suppressUntil = 0;
 
     time_t getRawRtcTime() {
         rtc.updateTime();

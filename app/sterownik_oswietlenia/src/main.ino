@@ -41,7 +41,7 @@ void setup() {
     settings.load();
 
     delay(500);
-    lightingController.begin(timeController);
+    lightingController.begin();
     displayController.clear();
 
     wdt_enable(WDTO_2S);
@@ -58,7 +58,6 @@ void loop() {
 
     if (lightingController.relaySwitched) {
         lightingController.relaySwitched = false;
-        timeController.suppressReads(500);
         delay(100);
         displayController.reinit();
     }

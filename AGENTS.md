@@ -32,12 +32,12 @@ app/sterownik_oswietlenia/
     Settings.h            # EEPROM-persisted user settings (start/stop times, timezone)
     Timezones.h           # Warsaw timezone DST rules (using Timezone library)
     Schedule.h            # Lighting schedule definition (phase arrays, power curves only)
-    TimeController.h      # DS1302 RTC wrapper with quorum boot, BCD validation, EMI suppression
+    TimeController.h      # DS1302 RTC wrapper: quorum boot, ATmega time extrapolation, verified time-set
     DisplayController.h   # 16x2 I2C LCD wrapper with auto-backlight timeout
     InputManager.h        # 4-button input with debounce, short press, and hold-repeat
     LightingController.h  # Header for the lighting state machine
     LightingController.cpp# Core logic: scheduler, ballast transitions, voltage feedback loop
-    UIManager.h           # Menu system (4 screens), inline edit with blinking cursor
+    UIManager.h           # Menu system (5 screens), inline edit with blinking cursor
   lib/
     virtuabotixRTC/       # Vendored DS1302 RTC library (not available via PlatformIO registry)
 ```
@@ -46,7 +46,7 @@ app/sterownik_oswietlenia/
 
 ### Main Loop
 
-`loop()` runs continuously: reads UTC time -> converts to local -> updates `LightingController` -> checks relay-switch EMI flag (suppresses RTC reads + reinits LCD if set) -> updates `DisplayController` (backlight timeout) -> updates `UIManager` (input + rendering).
+`loop()` runs continuously: reads the ATmega-tracked UTC time (`nowUTC()` never touches the RTC) -> converts to local -> updates `LightingController` -> if the relay-switch EMI flag is set, reinits the LCD after a 100ms settle -> updates `DisplayController` (backlight timeout) -> updates `UIManager` (input + rendering).
 
 ### LightingController - Two Nested State Machines
 
@@ -62,7 +62,7 @@ The schedule defines **Total System Power** as a percentage of all 5 tubes at fu
 perTubePower = (scheduleTotalSystemPower * 5.0) / tubesInMask
 ```
 
-The voltage feedback loop uses a proportional controller (`VOLTAGE_KP = 1.0`) comparing the 1-10V feedback reading against the target, adjusting PWM output each loop iteration. The PWM output is **inverted** (`ANALOG_WRITE_RESOLUTION - outputVoltage`).
+The voltage feedback loop uses a proportional controller with a per-iteration step clamp (`VOLTAGE_KP = 0.01`, `MAX_VOLTAGE_STEP = 0.1%`) comparing the 1-10V feedback reading against the target, adjusting PWM output each loop iteration. The PWM output is **inverted** (`ANALOG_WRITE_RESOLUTION - outputVoltage`).
 
 ### Ballast Mask System
 
@@ -89,7 +89,7 @@ Evening starts and ends on primaryPair (Grolux+Aquastar, warm/wide light) rather
 - **DS1302 signal line filtering**: All three signal lines (CE, SCLK, I/O) have 220 ohm series resistors to suppress EMI-induced transients from transformer/starter cables. CE has 10k pull-down + 100nF cap on the module. SCLK and I/O have 10k pull-downs to force LOW when ATmega pins float (reset, boot, brownout).
 - **DS1302 power supply**: Fed from Arduino's 3.3V regulator (not 5V) with a 220uF electrolytic on Vcc/GND at the module. Pending: 1N5819 Schottky diode in series on Vcc to block reverse current during power-off, ensuring clean battery switchover (parts on order). The 3.3V regulator filters transformer PSU transients that previously caused DS1302 resets on cold boot.
 - **DS1302 Write Protect**: WP bit (register 0x8E) is kept enabled (WP=1) as default state. Only cleared momentarily during explicit user time-set operations. WP is battery-backed, protecting clock registers from spurious writes during power transients.
-- **12V relay EMI**: The transformer relay (pin 2) generates inductive kickback on switching that can corrupt DS1302 reads and LCD HD44780 controller. Software mitigation: RTC reads are suppressed for 500ms after relay events, LCD is reinitialized after 100ms settle time.
+- **12V relay EMI**: The transformer relay (pin 2) generates inductive kickback on switching that can corrupt DS1302 reads and LCD HD44780 controller. Software mitigation: the LCD is reinitialized after a 100ms settle time (no runtime RTC reads exist to corrupt - see RTC Reliability).
 - **Potential I2C RTC upgrade**: If DS1302 reliability remains insufficient after all hardware mitigations, the I2C bus (A4/A5) is already available (shared with LCD at 0x27). A DS3231 or PCF8563 module can be added without rewiring - only firmware changes needed.
 
 ## Schedule Modification
@@ -98,7 +98,7 @@ Schedules are defined as `SchedulePhase` arrays in `Schedule.h`. Each phase spec
 
 ## UI Structure
 
-4 screens navigated by BTN_RIGHT: Info (power + phase + ballast status) -> Date/Time (editable) -> Timer Start/Stop (editable) -> Timezone (toggle). BTN_SET enters edit mode on screens 1-2; BTN_RIGHT cycles edit positions; BTN_PLUS/MINUS adjust values with hold-repeat. First button press on a dark screen only wakes the backlight.
+5 screens navigated by BTN_RIGHT: Info (time + system watts + phase countdown + tube status) -> Date/Time (editable) -> Timer Start/Stop (editable) -> Timezone (toggle) -> Override (ON/OFF + power %). BTN_SET enters edit mode on screens 1-2 and 4; BTN_RIGHT cycles edit positions; BTN_PLUS/MINUS adjust values with hold-repeat. First button press on a dark screen only wakes the backlight. A `*` next to the time on the Info screen flags a clock that was never verified against the RTC (failed boot quorum or unverified time-set).
 
 ## Dependencies
 
@@ -119,13 +119,15 @@ Managed via `platformio.ini`:
 
 ## RTC Reliability
 
-The DS1302 RTC is vulnerable to power transients from the transformer PSU. Multiple defense layers are implemented:
+The DS1302 RTC is vulnerable to power transients from the transformer PSU, and it resets (loses time) when power is cut while a transaction with it is in progress - reads and writes both trigger it; an idle bus survives on battery. Multiple defense layers are implemented:
 
 1. **Hardware**: 3.3V supply (filtered by regulator), 220uF cap, 220R series resistors on all signal lines, 10k pull-downs on CE/SCLK/IO, CE 100nF bypass cap. Pending: 1N5819 Schottky diode on Vcc (parts on order).
-2. **Boot quorum**: `begin()` performs 7 reads with 30ms spacing, requires 3+ to agree within +-2 seconds. Rejects garbled boot reads.
-3. **Runtime BCD validation**: `nowUTC()` validates every read (year 2000-2099, month 1-12, day 1-31, hour 0-23, min/sec 0-59). Bad reads fall back to lastKnownGoodTime + millis() elapsed.
-4. **No automatic writes**: RTC is never written to in the main loop. Only explicit user time-set operations write to DS1302. This prevents garbled reads from being written back as "corrections".
-5. **EMI suppression**: Relay switching events trigger 500ms RTC read suppression and LCD reinitialization.
+2. **Minimal bus access**: the DS1302 is touched only at boot and on explicit user time-set. `nowUTC()` never reads the hardware - it extrapolates the ATmega clock in 1s increments (the small millis delta keeps the 49.7-day millis wrap-around harmless). Normal operation keeps the bus silent, removing the power-cut-mid-transaction failure window.
+3. **Boot quorum**: `begin()` performs 7 reads with 30ms spacing, requires 3+ to agree within +-2 seconds; every reading is BCD-validated (year 2000-2099, month 1-12, day 1-31, hour 0-23, min/sec 0-59).
+4. **Fail-soft on quorum failure**: the system continues on the last raw reading (typically a phase-shifted 24h light cycle) instead of shutting down - intentional, so an unattended aquarium keeps its light cycle. The Info screen shows a `*` next to the time (driven by `bootQuorumReached`) until a verified time-set.
+5. **Verified time-set**: `commitTimeEdit()` writes, reads back, retries once, and sets `bootQuorumReached` only when the read-back is valid and matches within +-2s; on failure the flag is cleared so the `*` warning stays visible.
+6. **No automatic writes**: RTC is never written to in the main loop. Only explicit user time-set operations write to DS1302. This prevents garbled reads from being written back as "corrections".
+7. **LCD EMI handling**: Relay switching events reinit the LCD after a 100ms settle (there are no runtime RTC reads to suppress).
 
 ## Fault Detection
 

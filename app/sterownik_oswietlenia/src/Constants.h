@@ -39,7 +39,6 @@ const unsigned long BUTTON_DEBOUNCE_DELAY = 50; // ms
 const unsigned long LONG_PRESS_DELAY = 500; // ms to trigger a long press
 const unsigned long HOLD_REPEAT_DELAY = 150; // ms between repeats when holding
 const unsigned long SEQUENTIAL_SWITCH_DELAY_MS = 1000; // 1 second between switching ballasts
-const unsigned long RTC_SYNC_INTERVAL_MS = 60000UL; // 60s between RTC hardware reads
 const unsigned long STABILITY_WINDOW_MS = 10000UL;   // continuous window in ±2% before relay switch
 const unsigned long SOFT_START_DURATION_MS = 120000UL; // 2 min ramp on boot/time-jump into active period
 const unsigned long FAN_COOLDOWN_MS = 300000UL; // 5 minutes cooldown after lights off

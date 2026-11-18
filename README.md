@@ -64,7 +64,7 @@ To maximize plant growth and health with this new lighting schedule, CO2 dosing 
 
 ## DS1302 RTC Reliability
 
-The DS1302 RTC module loses time on cold boot when powered from the transformer PSU. The transients on the 5V rail during power-on/off cause a full Power-On Reset (POR) of the DS1302 chip. Multiple hardware and software defense layers have been implemented.
+The DS1302 RTC module loses time when power is cut while a transaction with it is in progress - reads and writes both trigger the reset; with the bus idle at power-off the RTC survives on battery and keeps time. Multiple hardware and software defense layers have been implemented.
 
 ### Current Hardware Modifications
 
@@ -100,11 +100,13 @@ The Schottky diode blocks reverse current when power drops, preventing the capac
 
 ### Software Defenses
 
-1. **Boot quorum**: 7 reads with 30ms spacing, requires 3+ to agree within +-2 seconds
-2. **Runtime BCD validation**: every read is validated (year/month/day/hour/min/sec ranges), bad reads fall back to lastKnownGoodTime + millis() elapsed
-3. **No automatic writes**: RTC is never written to in the main loop, only during explicit user time-set
-4. **EMI suppression**: relay switching events trigger 500ms RTC read suppression and LCD reinitialization
-5. **Write Protect**: WP bit kept enabled, only cleared during user time-set operations
+1. **Minimal bus access**: the DS1302 is read only at boot and written only during explicit user time-set; normal operation runs on the ATmega's own clock, so the bus is silent when power is cut
+2. **Boot quorum**: 7 reads with 30ms spacing, requires 3+ to agree within +-2 seconds; every reading is validated (year/month/day/hour/min/sec ranges)
+3. **Fail-soft on quorum failure**: the schedule continues on the last raw reading (a phase-shifted light cycle) so an unattended aquarium keeps its light; the Info screen shows a `*` next to the time until a verified time-set
+4. **Verified time-set**: the time-set write is read back and retried once; the `*` clears only when the read-back matches within +-2 seconds
+5. **No automatic writes**: RTC is never written to in the main loop, only during explicit user time-set
+6. **EMI handling**: relay switching events reinit the LCD after a 100ms settle
+7. **Write Protect**: WP bit kept enabled, only cleared during user time-set operations
 
 ### Fallback Plan - I2C RTC
 

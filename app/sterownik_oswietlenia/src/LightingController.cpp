@@ -1,5 +1,4 @@
 #include "LightingController.h"
-#include "TimeController.h"
 #include <Arduino.h>
 
 const unsigned long TRANSITION_STABILIZE_TIMEOUT = 60000UL; // 60s fallback - system always floats on PWM, window logic is primary
@@ -9,8 +8,7 @@ LightingController::LightingController() {
     currentBallastMask = 0;
 }
 
-void LightingController::begin(TimeController& tc) {
-    timeCtrl = &tc;
+void LightingController::begin() {
     pinMode(VOLTAGE_OUTPUT_PIN, OUTPUT);
     pinMode(SWITCH_TRANSFORMER_PIN, OUTPUT);
     pinMode(SWITCH_BALLAST_1_PIN, OUTPUT);
@@ -406,7 +404,6 @@ void LightingController::setBallasts(uint8_t mask) {
     digitalWrite(SWITCH_BALLAST_1_PIN, (mask & BALLAST_1) ? LOW : HIGH);
     digitalWrite(SWITCH_BALLAST_2_PIN, (mask & BALLAST_2) ? LOW : HIGH);
     digitalWrite(SWITCH_BALLAST_3_PIN, (mask & BALLAST_3) ? LOW : HIGH);
-    if (timeCtrl) timeCtrl->suppressReads(500);
     currentBallastMask = mask;
 }
 
