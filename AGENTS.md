@@ -20,6 +20,10 @@ pio device monitor
 
 There are no tests, linters, or CI pipelines in this project.
 
+## Branching
+
+Single-developer repository. Commit directly to the default branch (`master`) unless a change genuinely needs isolation - a risky experiment, work that must not ship yet, or a change that needs review before it lands. No PR is required and there is no CI, so a branch only earns its keep when it protects something.
+
 ## Code Organization
 
 ```
