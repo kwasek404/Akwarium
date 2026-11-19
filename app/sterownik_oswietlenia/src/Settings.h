@@ -13,6 +13,7 @@ struct Settings {
     int stopHour = 20;
     int stopMinute = 0;
     TimezoneSetting timezone = TZ_WARSAW;
+    int coldStartPercent = COLD_START_DEFAULT_PERCENT;
 
     void load() {
         DEBUG_PRINTLN("Settings: Loading from EEPROM...");
@@ -22,7 +23,11 @@ struct Settings {
         stopMinute = EEPROM.read(EEPROM_TIMER_STOP_MINUTE_ADDR);
         timezone = (TimezoneSetting)EEPROM.read(EEPROM_TIMEZONE_ADDR);
         if (timezone > TZ_WARSAW) timezone = TZ_WARSAW; // Basic validation
-        DEBUG_PRINTF("Settings: Start=%02d:%02d, Stop=%02d:%02d, TZ=%d\n", startHour, startMinute, stopHour, stopMinute, timezone);
+        int storedColdStart = EEPROM.read(EEPROM_COLD_START_ADDR);
+        coldStartPercent = (storedColdStart >= COLD_START_MIN_PERCENT && storedColdStart <= COLD_START_MAX_PERCENT &&
+                            (storedColdStart - COLD_START_MIN_PERCENT) % COLD_START_STEP_PERCENT == 0)
+                           ? storedColdStart : COLD_START_DEFAULT_PERCENT;
+        DEBUG_PRINTF("Settings: Start=%02d:%02d, Stop=%02d:%02d, TZ=%d, ColdStart=%d\n", startHour, startMinute, stopHour, stopMinute, timezone, coldStartPercent);
     }
 
     void save() {
@@ -32,6 +37,7 @@ struct Settings {
         EEPROM.write(EEPROM_TIMER_STOP_HOUR_ADDR, stopHour);
         EEPROM.write(EEPROM_TIMER_STOP_MINUTE_ADDR, stopMinute);
         EEPROM.write(EEPROM_TIMEZONE_ADDR, timezone);
+        EEPROM.write(EEPROM_COLD_START_ADDR, coldStartPercent);
         DEBUG_PRINTLN("Settings: Save complete.");
     }
 };

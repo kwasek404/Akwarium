@@ -38,7 +38,7 @@ private:
     enum class TransitionState {
         IDLE,
         START_TRANSITION,
-        WAIT_FOR_DIM,
+        WAIT_FOR_SETTLE,
         SWITCH_BALLAST,
         RAMP_UP,
         WAIT_FOR_BRIGHT,
@@ -52,6 +52,7 @@ private:
     float       targetPowerPercent = 0.0f;
     uint8_t     scheduleTargetBallastMask = 0;
     float       scheduleTargetPower = 0.0f;
+    float       scheduleTargetSystemPower = 0.0f;
 
     unsigned long lastBallastSwitchTime = 0;
     unsigned long transitionStartTime = 0;
@@ -74,21 +75,43 @@ private:
     long        cachedNowSeconds = 0;
     long        cachedStartSeconds = 0;
     long        cachedStopSeconds = 0;
+    long        cachedMorningDuration = 0;
+    long        cachedSiestaSeconds = 0;
 
-    unsigned long stabilityWindowStart = 0;
+    // Settle gate: the PWM loop always ripples, so convergence is judged by
+    // peak-to-peak shrinkage between windows, never by absolute error.
+    unsigned long settleWindowStart = 0;
+    float         settleWindowPeak = 0.0f;
+    float         settlePreviousPeak = 0.0f;
+    uint8_t       settleConvergeCount = 0;
 
     bool          softStartActive = false;
     unsigned long softStartBeginMs = 0;
     bool          firstUpdate = true;
 
+    // Day budget: block durations plus phase boundaries in seconds from the start
+    // of each block. Index 0 is the block start, the last entry is its end.
+    struct BlockPlan {
+        long siestaSeconds;
+        long morningDuration;
+        long eveningDuration;
+        long morningBoundaries[PRO_SCHEDULE_MORNING_PHASES_COUNT + 1];
+        long eveningBoundaries[PRO_SCHEDULE_EVENING_PHASES_COUNT + 1];
+    };
+
     void detectFaults();
-    void runScheduler(long nowSeconds, long startSeconds, long stopSeconds);
-    void processActiveBlock(long blockStartSeconds, long blockDuration,
+    void buildBlockPlan(long dayDuration, BlockPlan& plan) const;
+    void enforceBoundaryOrder(long* boundaries, int count) const;
+    void runScheduler(long nowSeconds, long startSeconds, long stopSeconds, float coldStartPercent);
+    void processActiveBlock(long blockStartSeconds, const long* boundaries,
                             const SchedulePhase* phases, int phaseCount,
-                            long nowSeconds, bool isMorning);
+                            long nowSeconds, bool isMorning, float coldStartPercent);
     void updateDailyRotation(time_t now);
-    uint8_t selectOptimalMask(float systemPower, bool isMorning) const;
+    uint8_t selectOptimalMask(float systemPower, bool isMorning, float coldStartPercent) const;
+    float currentMaskTargetPower() const;
     void manageTransitions();
+    void resetSettleGate();
+    bool settleGateConverged();
     void manageTransformer();
     void setBallasts(uint8_t mask);
     int  countTubesInMask(uint8_t mask) const;

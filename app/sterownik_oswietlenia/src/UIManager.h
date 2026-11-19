@@ -69,7 +69,7 @@ public:
 
     private:
 
-        enum class EditMode { NONE, TIME, TIMER, OVERRIDE };
+        enum class EditMode { NONE, TIME, TIMER, OVERRIDE, COLD_START };
 
         
 
@@ -98,6 +98,8 @@ public:
         // Override edit staging - applied only on BTN_SET confirmation
         bool editOverrideEnabled = false;
         uint8_t editOverridePower = 0;
+        // Cold start edit staging - applied only on BTN_SET confirmation
+        int editColdStart = COLD_START_DEFAULT_PERCENT;
 
     
 
@@ -169,6 +171,18 @@ public:
 
                     }
 
+                    if (currentScreen == 5) {
+
+                        editMode = EditMode::COLD_START;
+
+                        editPos = 0;
+
+                        editColdStart = settings.coldStartPercent;
+
+                        drawCurrentScreen(true);
+
+                    }
+
                     break;
 
                 case BTN_PLUS:
@@ -205,6 +219,12 @@ public:
 
                     lighting.overridePowerPercent = editOverridePower;
 
+                } else if (editMode == EditMode::COLD_START) {
+
+                    settings.coldStartPercent = editColdStart;
+
+                    settings.save();
+
                 } else {
 
                     settings.save();
@@ -234,6 +254,10 @@ public:
             } else if (editMode == EditMode::OVERRIDE) {
 
                 handleOverrideEdit(action);
+
+            } else if (editMode == EditMode::COLD_START) {
+
+                handleColdStartEdit(action);
 
             }
 
@@ -341,7 +365,14 @@ public:
 
     
 
-        void handleTimezoneEdit(Button btn) {
+        void handleColdStartEdit(ButtonAction action) {
+            if (action.button != BTN_PLUS && action.button != BTN_MINUS) return;
+            int dir = (action.button == BTN_PLUS) ? 1 : -1;
+            editColdStart = constrain(editColdStart + dir * COLD_START_STEP_PERCENT,
+                                      COLD_START_MIN_PERCENT, COLD_START_MAX_PERCENT);
+        }
+
+    void handleTimezoneEdit(Button btn) {
 
             if (settings.timezone == TZ_UTC) {
 
@@ -466,6 +497,20 @@ public:
 
                 }
 
+            } else if (editMode == EditMode::COLD_START) {
+
+                if (blinkState) {
+
+                    display.print(11, 0, "   ");
+
+                } else {
+
+                    snprintf(buffer, sizeof(buffer), "%3d", editColdStart);
+
+                    display.print(11, 0, buffer);
+
+                }
+
             }
 
         }
@@ -480,6 +525,7 @@ public:
             case 2: drawTimerScreen(); break;
             case 3: drawTimezoneScreen(); break;
             case 4: drawOverrideScreen(); break;
+            case 5: drawColdStartScreen(); break;
         }
     }
 
@@ -548,6 +594,16 @@ public:
         snprintf(buffer, sizeof(buffer), "Override:    %s", en ? " ON" : "OFF");
         display.print(0, 0, buffer);
         snprintf(buffer, sizeof(buffer), "Power:      %3d%%", pwr);
+        display.print(0, 1, buffer);
+    }
+
+    void drawColdStartScreen() {
+        char buffer[17];
+        int value = (editMode == EditMode::COLD_START) ? editColdStart : settings.coldStartPercent;
+        snprintf(buffer, sizeof(buffer), "ColdStart: %3d%%", value);
+        display.print(0, 0, buffer);
+        // 1->3 tube join at 0.6 of the floor, 3->5 tube join at the floor itself
+        snprintf(buffer, sizeof(buffer), "Join %2d/%2d%% sys", value * 6 / 10, value);
         display.print(0, 1, buffer);
     }
 };

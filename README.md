@@ -9,56 +9,64 @@ This firmware implements an advanced, dynamic lighting schedule for professional
 
 ## How It Works
 
-The controller uses a proportional, multi-phase schedule that scales automatically to the **Start** and **Stop** times you set in the menu. The day is divided into a **Morning Block**, a **Siesta** (mid-day dark period), and an **Evening Block**. The proportions of each phase within these blocks are expertly tuned for plant health and visual appeal.
+The controller uses a proportional, multi-phase schedule that adapts to the **Start** and **Stop** times you set in the menu. The day is divided into a **Morning Block**, a **Siesta** (mid-day dark period), and an **Evening Block**.
+
+The schedule uses a **budget protocol**: the seven shaped segments (dawn, sunrise, morning taper, awakening, zenith rise, zenith fall, dusk) have fixed minute lengths, and the two bright plateaus absorb whatever time is left. The siesta is a **fixed 3 hours** regardless of photoperiod. This means the shape of the day is the same whether you run 8 or 12 hours of light - a longer photoperiod gives more time at the plateaus, not steeper ramps or a longer dark break. Ramps stay gentle for the fish and give plants time to ramp up photosynthesis.
+
+The **cold-start setting** (menu, default 50%) defines the minimum per-tube power at which a cold tube reliably strikes. It drives the dawn start level and the exact power at which each additional ballast joins, so you can calibrate it to your own tubes instead of reflashing firmware.
 
 The system features:
-- **Lumen-Compensated Ballast Switching:** To prevent jarring flashes of light, the controller pre-dims the light, switches a ballast, and then smoothly compensates the power to ensure a seamless transition.
+- **Seamless Ballast Switching:** Ballast changes are timed on a measured feedback envelope rather than a fixed delay, and the per-tube target follows the new tube count, so total light stays continuous through every ballast shed.
 - **Quadratic Ramps:** "Ease-in" and "ease-out" light changes for more natural and organic dawn/dusk effects.
 - **Fault Detection:** Automatically detects if the 1-10V control circuit fails and safely shuts down the ballasts.
 - **System Power Logic:** The schedule defines the desired **Total System Power** (as a % of all 5 tubes). The controller intelligently calculates the required per-ballast power to achieve this target, with a safety clamp at 100%.
-- **Dynamic Ballast Selection:** The schedule defines only power curves - ballast masks are computed at runtime using the minimum number of tubes needed. This maximizes total tube-hours (tube lifetime).
-- **Daily B1/B2 Rotation:** The "primary pair" (first ballast on in the evening, last off at dusk) alternates daily between B1 and B2, illuminating different aquarium zones on alternating days.
+- **Dynamic Ballast Selection:** The schedule defines only power curves - ballast masks are computed at runtime using the minimum number of tubes needed, with every added ballast igniting exactly at the cold-start floor. This maximizes total tube-hours (tube lifetime).
+- **Daily B1/B2 Rotation:** The "primary pair" (the two-tube stage between the single dawn/dusk tube and full output) alternates daily between B1 and B2, illuminating different aquarium zones on alternating days.
 
 ## Recommended Lamp Configuration
 
 For the schedule to work as designed, the lamps should be arranged as follows:
--   **BALLAST 1 (2 tubes):** 1x Sylvania Grolux + 1x Sylvania Aquastar (alternates daily with B2 as primary evening pair)
--   **BALLAST 2 (2 tubes):** 1x Sylvania Grolux + 1x Sylvania Aquastar (alternates daily with B1 as primary evening pair)
--   **BALLAST 3 (1 tube):** 1x Sylvania Grolux (always the first light on in the morning dawn)
+-   **BALLAST 1 (2 tubes):** 1x Sylvania Grolux + 1x Sylvania Aquastar (alternates daily with B2 as the primary pair)
+-   **BALLAST 2 (2 tubes):** 1x Sylvania Grolux + 1x Sylvania Aquastar (alternates daily with B1 as the primary pair)
+-   **BALLAST 3 (1 tube):** 1x Sylvania Grolux (the solo tube at every dawn and dusk)
 
-## Schedule Simulation for 09:00 - 21:00
+## Schedule Simulation for 10:00 - 18:00
 
-Here is a simulation of how the lighting day will look with settings of **Start: 09:00** and **Stop: 21:00**.
+The example below uses **Start: 10:00** and **Stop: 18:00** with the default cold-start setting (50%). This is the starting photoperiod - it may be lengthened incrementally while watching water parameters, and the shape of the day stays the same.
 
--   **Total Day Duration:** 12 hours
--   **Siesta Period:** 13:26 - 17:02 (3 hours 36 minutes)
+-   **Total Day Duration:** 8 hours
+-   **Siesta Period:** 12:18 - 15:18 (fixed 3 hours)
 
-### Morning Block (09:00 - 13:26)
+### Morning Block (10:00 - 12:18)
 | Phase | Start Time | End Time | Duration | Active Tubes | Power (System%) | Power (Per-Tube%) |
 |---|---|---|---|---|---|---|
-| **Dawn** | 09:00 | 10:06 | ~1h 6m | 1 (B3) | 0% -> 10% (ease-in) | 0% -> 50% |
-| **Sunrise** | 10:06 | 11:13 | ~1h 7m | 3 (B3+primary) | 10% -> 60% (linear) | 16.7% -> 100% |
-| **Morning** | 11:13 | 12:59 | ~1h 46m | 3 (B3+primary) | HOLD 60% | 100% |
-| **SiestaR** | 12:59 | 13:26 | ~27 min | 3 (B3+primary) | 60% -> 0% (ease-out)| 100% -> 0% |
+| **Dawn** | 10:00 | 10:12 | 12 min | 1 (B3) | 10% -> 15% (ease-in) | 50% -> 75% |
+| **Sunrise** | 10:12 | 10:32 | 20 min | 1 -> 3 (B3, then + primary) | 15% -> 60% (linear) | 75% -> 100%, then 50% -> 100% |
+| **Morning** | 10:32 | 12:03 | 1h 31m | 3 (B3 + primary) | HOLD 60% | 100% |
+| **SiestaR** | 12:03 | 12:18 | 15 min | 3 -> 1 (B3) | 60% -> 0% (ease-out)| 100% -> 0% |
 
-### Evening Block (17:02 - 21:00)
+### Evening Block (15:18 - 18:00)
 | Phase | Start Time | End Time | Duration | Active Tubes | Power (System%) | Power (Per-Tube%) |
 |---|---|---|---|---|---|---|
-| **Awakening** | 17:02 | 17:38 | ~36 min | 2 (primary) | 0% -> 40% (ease-in) | 0% -> 100% |
-| **ZenithRmp** | 17:38 | 18:01 | ~23 min | 5 (All) | 40% -> 100% (linear) | 40% -> 100% |
-| **Zenith** | 18:01 | 20:25 | ~2h 24m | 5 (All) | HOLD 100% | 100% |
-| **ZenithD** | 20:25 | 20:38 | ~13 min | 5 (All) | 100% -> 40% (linear) | 100% -> 40% |
-| **Dusk** | 20:38 | 21:00 | ~22 min | 2 (primary) | 40% -> 0% (ease-out)| 100% -> 0% |
+| **Awakening** | 15:18 | 15:36 | 18 min | 1 -> 3 (B3, then + primary) | 10% -> 40% (ease-in) | 50% -> 100%, then 50% -> 67% |
+| **ZenithRmp** | 15:36 | 15:52 | 16 min | 3 -> 5 (All) | 40% -> 100% (linear) | 67% -> 100% |
+| **Zenith** | 15:52 | 17:28 | 1h 36m | 5 (All) | HOLD 100% | 100% |
+| **ZenithD** | 17:28 | 17:40 | 12 min | 5 (All) | 100% -> 40% (linear) | 100% -> 40% |
+| **Dusk** | 17:40 | 18:00 | 20 min | 5 -> 1 (B3) | 40% -> 0% (ease-out)| 40% -> 0% |
 
-*Note: "primary" alternates daily between B1 and B2 based on `(day + month*31) % 2`. The evening starts and ends with the warm Grolux+Aquastar pair rather than B3 solo, giving a warmer dusk aesthetic.*
+Ballast switch moments: 10:18 (1 -> 3 tubes), 12:15 (3 -> 1), 12:18 (1 -> 0), 15:18 (0 -> 1), 15:33 (1 -> 3), 15:39 (3 -> 5), 17:53 (5 -> 3), 17:54 (3 -> 1). Every shed is continuous in light output. The 1 -> 3 addition at 10:18 and 15:33 steps the light by about 1.5x at the default 50% cold-start setting - set the cold-start to 30% or lower to make those transitions fully continuous.
+
+*Note: "primary" alternates daily between B1 and B2 based on `(day + month*31) % 2`. Both blocks begin and end on B3 solo (single Grolux): the low-power tails are where color matters more than brightness, and it keeps the pairs off during the long dim periods.*
 
 ## CO2 Dosing Recommendations
 
 To maximize plant growth and health with this new lighting schedule, CO2 dosing should be adjusted as follows:
 
--   **CO2 Start:** **07:00** (2 hours before the first light appears). This allows CO2 levels in the water to reach optimal concentration by the time the plants "wake up".
--   **CO2 Stop:** **20:00** (as the Zenith period begins to end). Plants will not consume significant CO2 during the low-light dusk, and this prevents CO2 buildup overnight, which can be harmful to fish.
--   **IMPORTANT:** **Do NOT turn off CO2 during the Siesta.** The siesta is designed to allow CO2 levels to replenish in the water. When the "Awakening" phase begins, your plants will be met with a rich supply of CO2, triggering explosive growth.
+-   **CO2 Start:** **08:00** (2 hours before the first light appears). This allows CO2 levels in the water to reach optimal concentration by the time the plants "wake up".
+-   **CO2 Stop:** **17:00** (as the Zenith period begins to end). Plants will not consume significant CO2 during the low-light dusk, and this prevents CO2 buildup overnight, which can be harmful to fish.
+-   **IMPORTANT:** **Do NOT turn off CO2 during the Siesta** (12:18 - 15:18). The siesta is designed to allow CO2 levels to replenish in the water. When the "Awakening" phase begins, your plants will be met with a rich supply of CO2, triggering explosive growth.
+
+If you change the photoperiod, move the CO2 window with it: start 2 hours before lights on, stop as the evening zenith begins to fall.
 
 ---
 

@@ -32,6 +32,14 @@ const int EEPROM_TIMER_START_MINUTE_ADDR = 1;
 const int EEPROM_TIMER_STOP_HOUR_ADDR = 2;
 const int EEPROM_TIMER_STOP_MINUTE_ADDR = 3;
 const int EEPROM_TIMEZONE_ADDR = 4;
+const int EEPROM_COLD_START_ADDR = 5; // 0-4 are taken by the settings above
+
+// Cold-start setting: per-tube arc ignition floor, and the system-% join points
+// for the 1->3 and 3->5 tube masks are derived from it (0.6X and X).
+const int COLD_START_MIN_PERCENT = 10;
+const int COLD_START_MAX_PERCENT = 60;
+const int COLD_START_STEP_PERCENT = 5;
+const int COLD_START_DEFAULT_PERCENT = 50;
 
 // Behavior Constants
 const unsigned long ACTIVITY_BACKLIGHT_SECONDS = 60;
@@ -39,10 +47,20 @@ const unsigned long BUTTON_DEBOUNCE_DELAY = 50; // ms
 const unsigned long LONG_PRESS_DELAY = 500; // ms to trigger a long press
 const unsigned long HOLD_REPEAT_DELAY = 150; // ms between repeats when holding
 const unsigned long SEQUENTIAL_SWITCH_DELAY_MS = 1000; // 1 second between switching ballasts
-const unsigned long STABILITY_WINDOW_MS = 10000UL;   // continuous window in ±2% before relay switch
 const unsigned long SOFT_START_DURATION_MS = 120000UL; // 2 min ramp on boot/time-jump into active period
 const unsigned long FAN_COOLDOWN_MS = 300000UL; // 5 minutes cooldown after lights off
 const unsigned long TRANSFORMER_WARMUP_MS = 1500; // 1.5s for 1-10V circuit stabilization
+
+// Transition settle gate - hardware-calibration starting values, tuned on the device.
+// The 1-10V feedback loop always ripples, so convergence is judged by peak-to-peak
+// shrinkage between windows, never by absolute error.
+// TRANSITION_SETTLE_WINDOW_MS must be at least 2x the measured ripple period, or a
+// window can straddle a trough and read as shrinkage. Calibrate this window FIRST on
+// hardware, ahead of the peak ceiling and the shrink tolerance.
+const unsigned long TRANSITION_SETTLE_WINDOW_MS = 500;
+const float TRANSITION_SETTLE_SHRINK_TOLERANCE = 0.5f;
+const float TRANSITION_SETTLE_PEAK_CEILING = 10.0f;
+const uint8_t TRANSITION_SETTLE_CONSECUTIVE_WINDOWS = 2;
 
 // Lighting Control
 const int ANALOG_READ_RESOLUTION = 1023;
@@ -53,7 +71,6 @@ const int ANALOG_WRITE_RESOLUTION = 255;
 // At ~200Hz: MAX_VOLTAGE_STEP*200 = 20%/s max; near target (<10% error): proportional, quieter.
 const float VOLTAGE_KP       = 0.01f;  // proportional gain (error% -> step%)
 const float MAX_VOLTAGE_STEP = 0.1f;   // max step per call (% of control range)
-const float MIN_COLD_PER_TUBE_POWER = 50.0f;   // cold-start minimum per-tube % (arc ignition)
 const float MIN_WARM_PER_TUBE_POWER = 5.0f;    // warm operation minimum per-tube % (stable arc)
 const unsigned long TUBE_WARMUP_MS = 300000UL;  // 5 min for tube arc/gas stabilization
 
@@ -66,6 +83,6 @@ const float CATHODE_WATTS_PER_TUBE = 3.5f;         // cathode heating, constant 
 const float ARC_WATTS_PER_TUBE = 50.5f;            // scales linearly with dimming
 
 // UI Constants
-const int MAIN_MENU_SIZE = 5;
+const int MAIN_MENU_SIZE = 6;
 
 #endif // CONSTANTS_H

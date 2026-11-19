@@ -31,13 +31,13 @@ app/sterownik_oswietlenia/
     Debug.h               # Compile-time debug macros (disabled by default)
     Settings.h            # EEPROM-persisted user settings (start/stop times, timezone)
     Timezones.h           # Warsaw timezone DST rules (using Timezone library)
-    Schedule.h            # Lighting schedule definition (phase arrays, power curves only)
+    Schedule.h            # Lighting schedule definition (phase arrays, power anchors, minute budgets)
     TimeController.h      # DS1302 RTC wrapper: quorum boot, ATmega time extrapolation, verified time-set
     DisplayController.h   # 16x2 I2C LCD wrapper with auto-backlight timeout
     InputManager.h        # 4-button input with debounce, short press, and hold-repeat
     LightingController.h  # Header for the lighting state machine
     LightingController.cpp# Core logic: scheduler, ballast transitions, voltage feedback loop
-    UIManager.h           # Menu system (5 screens), inline edit with blinking cursor
+    UIManager.h           # Menu system (6 screens), inline edit with blinking cursor
   lib/
     virtuabotixRTC/       # Vendored DS1302 RTC library (not available via PlatformIO registry)
 ```
@@ -50,9 +50,9 @@ app/sterownik_oswietlenia/
 
 ### LightingController - Two Nested State Machines
 
-1. **MainState** (`OFF` / `MORNING_BLOCK` / `SIESTA` / `EVENING_BLOCK` / `FAULT`): Determined each loop by comparing current time against schedule boundaries. The day is split into morning and evening blocks around a siesta (37%-67% of total day duration).
+1. **MainState** (`OFF` / `MORNING_BLOCK` / `SIESTA` / `EVENING_BLOCK` / `FAULT`): Determined each loop by comparing current time against schedule boundaries. The day is split into morning and evening blocks around a **fixed 180-minute siesta**.
 
-2. **TransitionState** (ballast switching sub-FSM): When the schedule demands a different ballast combination, the controller executes a multi-step transition: dim to 5% -> switch one ballast -> compensate power for new tube count -> ramp back up. Multiple ballast changes are sequenced with 1-second delays via `FINISH_TRANSITION`.
+2. **TransitionState** (ballast switching sub-FSM): When the schedule demands a different ballast combination, the controller waits for the feedback envelope to converge, switches one relay, then lets the regulation loop follow the new mask's per-tube target. There is no pre-dim. Multiple ballast changes are sequenced with 1-second delays via `FINISH_TRANSITION`.
 
 ### Power Model - Critical to Understand
 
@@ -70,12 +70,14 @@ Ballasts are addressed via bitmask: `BALLAST_1 = 0x01` (2 tubes), `BALLAST_2 = 0
 
 ### Dynamic Ballast Selection
 
-The schedule no longer contains ballast masks - it defines only power curves. `selectOptimalMask()` chooses the minimum number of tubes needed for the current system power level:
+The schedule no longer contains ballast masks - it defines only power curves. `selectOptimalMask()` chooses the minimum number of tubes needed for the current system power level, derived from the runtime cold-start setting X (default 50%, see UI):
 
-- **Morning**: B3 solo (0-20%), B3 + primaryPair (20-60%)
-- **Evening**: primaryPair solo (0-40%), all 5 tubes (40-100%)
+- **Both blocks**: B3 solo up to `0.6X`, B3 + primaryPair up to `X`, all 5 tubes above `X` (evening only)
+- **Morning caps at 3 tubes** - the secondary pair is never lit before the siesta
 
-Evening starts and ends on primaryPair (Grolux+Aquastar, warm/wide light) rather than B3 solo, giving the evening block a warmer aesthetic than the dawn.
+The thresholds are exactly the points where the new mask's per-tube power equals X, so every added ballast ignites at its cold-strike floor by construction. Consequence worth knowing: the 1->3 tube add steps the light by `3X - 100` percentage points when X > 33.3 (the single tube is already clamped at 100%). Setting X <= 33 makes that transition continuous - no firmware change needed.
+
+Both blocks start and end on **B3 solo** (single Grolux). The warm-pair evening look is a deliberate aesthetic choice for the low-power tails, and it keeps B1/B2 off during the long dim periods.
 
 `primaryPair` alternates daily between B1 and B2 based on `(day + month*31) % 2`. This ensures different aquarium zones receive the "primary" solo light on alternating days, evening out tube wear as a side effect.
 
@@ -94,11 +96,21 @@ Evening starts and ends on primaryPair (Grolux+Aquastar, warm/wide light) rather
 
 ## Schedule Modification
 
-Schedules are defined as `SchedulePhase` arrays in `Schedule.h`. Each phase specifies: name, start/end percent within its block, ramp type (`RAMP_LINEAR`, `RAMP_QUAD_IN`, `RAMP_QUAD_OUT`, `HOLD`), and start/end power as **system-level percentages** (not per-tube). Ballast masks are no longer part of the schedule - they are computed dynamically by `selectOptimalMask()` in `LightingController.cpp` based on the current power level and block type (morning/evening). Phase percentages must be contiguous within a block (0.0 to 1.0). The siesta boundary is controlled by `SIESTA_START_PERCENT_OF_DAY` (0.37) and `SIESTA_END_PERCENT_OF_DAY` (0.67).
+**Budget protocol.** Phase timing is not proportional to the block length. Seven shaped segments have fixed minute budgets and the two HOLD phases absorb whatever remains, so the visible shape of the day is identical at any photoperiod and extra day length becomes plateau time instead of steeper ramps:
+
+- Morning (47 min shaped): Dawn 12 (quad-in), Sunrise 20 (linear), Morning HOLD, SiestaR 15 (quad-out)
+- Evening (66 min shaped): Awakening 18 (quad-in), ZenithRmp 16 (linear), Zenith HOLD, ZenithD 12 (linear), Dusk 20 (quad-out)
+- Siesta is a **fixed 180 minutes**, not a fraction of the day, clamped only so the shaped budgets still fit
+- The lit time keeps the original 30:35 morning:evening split
+- Boundaries are computed at runtime by `buildBlockPlan()` in `LightingController.cpp`; the ramps compress proportionally only below roughly 5h03 of photoperiod (the evening block is the binding constraint)
+
+`SchedulePhase` in `Schedule.h` carries name, ramp type and power anchors only - no percentages. Power anchors are **system-level** percentages (not per-tube); the Dawn/Awakening start and the Dawn end are derived from the cold-start setting (`0.2X`, `0.3X`), the 40/60/100 anchors are tube-count-derived and fixed. Ballast masks are computed dynamically by `selectOptimalMask()`.
+
+**Ballast transitions.** On addition there is no pre-dim: the current mask is held at its own natural per-tube value and the new tubes strike exactly at X. On removal the switch happens first and the per-tube target follows, which keeps total light continuous through every shed. The pre-switch settle gate measures **error-envelope shrinkage between windows**, never absolute error: the 1-10V feedback line sits behind a capacitor discharge gate, so it ripples forever and the regulator corrects continuously - a "quiet" criterion can never be satisfied. `TRANSITION_SETTLE_WINDOW_MS` must be at least 2x the measured ripple period and is the first constant to calibrate on hardware, ahead of the peak ceiling and the shrink tolerance. `TRANSITION_STABILIZE_TIMEOUT` (60s) remains the hard fallback.
 
 ## UI Structure
 
-5 screens navigated by BTN_RIGHT: Info (time + system watts + phase countdown + tube status) -> Date/Time (editable) -> Timer Start/Stop (editable) -> Timezone (toggle) -> Override (ON/OFF + power %). BTN_SET enters edit mode on screens 1-2 and 4; BTN_RIGHT cycles edit positions; BTN_PLUS/MINUS adjust values with hold-repeat. First button press on a dark screen only wakes the backlight. A `*` next to the time on the Info screen flags a clock that was never verified against the RTC (failed boot quorum or unverified time-set).
+6 screens navigated by BTN_RIGHT: Info (time + system watts + phase countdown + tube status) -> Date/Time (editable) -> Timer Start/Stop (editable) -> Timezone (toggle) -> Override (ON/OFF + power %) -> ColdStart (strike floor % + derived join thresholds). BTN_SET enters edit mode on screens 1-2, 4 and 5; BTN_RIGHT cycles edit positions; BTN_PLUS/MINUS adjust values with hold-repeat. First button press on a dark screen only wakes the backlight. A `*` next to the time on the Info screen flags a clock that was never verified against the RTC (failed boot quorum or unverified time-set).
 
 ## Dependencies
 

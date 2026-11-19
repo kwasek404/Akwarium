@@ -2,7 +2,6 @@
 #include <Arduino.h>
 
 const unsigned long TRANSITION_STABILIZE_TIMEOUT = 60000UL; // 60s fallback - system always floats on PWM, window logic is primary
-const float STABILIZATION_THRESHOLD = 2.0f;
 
 LightingController::LightingController() {
     currentBallastMask = 0;
@@ -32,6 +31,8 @@ void LightingController::update(time_t now, const Settings& settings) {
         currentPhaseName = "Override";
         scheduleTargetBallastMask = (overridePowerPercent > 0) ? (BALLAST_1 | BALLAST_2 | BALLAST_3) : 0;
         scheduleTargetPower = (float)overridePowerPercent;
+        // The override drives all five tubes at the same per-tube level.
+        scheduleTargetSystemPower = scheduleTargetPower;
         targetPowerPercent = scheduleTargetPower;
         manageTransformer();
         if (transformerOn) setBallasts(scheduleTargetBallastMask);
@@ -43,6 +44,7 @@ void LightingController::update(time_t now, const Settings& settings) {
 
     if (isFault) {
         scheduleTargetPower = 0;
+        scheduleTargetSystemPower = 0;
         scheduleTargetBallastMask = 0;
     } else {
         updateDailyRotation(now);
@@ -59,7 +61,7 @@ void LightingController::update(time_t now, const Settings& settings) {
         cachedNowSeconds = nowSeconds;
         cachedStartSeconds = startSeconds;
         cachedStopSeconds = stopSeconds;
-        runScheduler(nowSeconds, startSeconds, stopSeconds);
+        runScheduler(nowSeconds, startSeconds, stopSeconds, (float)settings.coldStartPercent);
 
         if (firstUpdate) {
             firstUpdate = false;
@@ -76,6 +78,8 @@ void LightingController::update(time_t now, const Settings& settings) {
         } else {
             float ramp = (float)elapsed / SOFT_START_DURATION_MS;
             scheduleTargetPower *= ramp;
+            // Keep the transition target consistent with the light level actually produced.
+            scheduleTargetSystemPower *= ramp;
         }
     }
 
@@ -122,7 +126,7 @@ long LightingController::getSecondsToNextPhase() const {
             return 0;
         }
         case MainState::SIESTA: {
-            long siestaEnd = cachedStartSeconds + (long)(totalDuration * SIESTA_END_PERCENT_OF_DAY);
+            long siestaEnd = cachedStartSeconds + cachedMorningDuration + cachedSiestaSeconds;
             return max(0L, siestaEnd - cachedNowSeconds);
         }
         case MainState::MORNING_BLOCK:
@@ -168,31 +172,90 @@ bool LightingController::tubesAreWarm() const {
            (millis() - lastBallastSwitchTime >= TUBE_WARMUP_MS);
 }
 
-uint8_t LightingController::selectOptimalMask(float systemPower, bool isMorning) const {
+uint8_t LightingController::selectOptimalMask(float systemPower, bool isMorning, float coldStartPercent) const {
     if (systemPower <= 0.0f) return 0;
 
-    // Cold-start thresholds: per-tube >= MIN_COLD_PER_TUBE_POWER after adding tubes.
-    // 1 tube: 50%*1/5=10%, 3 tubes: 50%*3/5=30%, 5 tubes: 50%*5/5=50%.
-    // Evening adds secondaryPair above 50% to reach full 5-tube output.
-    if (systemPower <= 30.0f) {
+    // Join points are derived from the cold-start setting X: the 1->3 tube join
+    // sits at 0.6X because the 3-tube mask then needs exactly X per tube, so a
+    // joining tube strikes at the cold floor. The 3->5 join sits at X for the
+    // same reason. Morning caps at 3 tubes.
+    if (systemPower <= 0.6f * coldStartPercent) {
         return BALLAST_3;
     }
-    if (systemPower <= 50.0f) {
+    if (systemPower <= coldStartPercent) {
         return BALLAST_3 | primaryPair;
     }
     if (isMorning) {
-        // Morning caps at 3 tubes - no secondaryPair needed below siesta
         return BALLAST_3 | primaryPair;
     }
     return primaryPair | secondaryPair | BALLAST_3;
 }
 
-void LightingController::runScheduler(long nowSeconds, long startSeconds, long stopSeconds) {
-    long totalDuration = stopSeconds - startSeconds;
-    if (totalDuration <= 0) { mainState = MainState::OFF; }
+// The pre-switch target is the current mask's own natural per-tube level, so the
+// total light stays continuous through a shed. On addition the new tubes strike
+// right at the cold floor: the mask change happens at the threshold where the new
+// mask's per-tube level equals it.
+float LightingController::currentMaskTargetPower() const {
+    int currentTubes = countTubesInMask(currentBallastMask);
+    if (currentTubes == 0) return 0.0f;
+    return constrain(scheduleTargetSystemPower * 5.0f / currentTubes, 0.0f, 100.0f);
+}
 
-    long siestaStartSeconds = startSeconds + totalDuration * SIESTA_START_PERCENT_OF_DAY;
-    long siestaEndSeconds = startSeconds + totalDuration * SIESTA_END_PERCENT_OF_DAY;
+void LightingController::enforceBoundaryOrder(long* boundaries, int count) const {
+    for (int i = 1; i < count; i++) {
+        if (boundaries[i] < boundaries[i - 1]) boundaries[i] = boundaries[i - 1];
+    }
+}
+
+void LightingController::buildBlockPlan(long dayDuration, BlockPlan& plan) const {
+    const long shapedTotal = SCHEDULE_MORNING_SHAPED_SECONDS + SCHEDULE_EVENING_SHAPED_SECONDS;
+    plan.siestaSeconds = constrain(dayDuration - shapedTotal, 0L, SCHEDULE_SIESTA_SECONDS);
+
+    long litSeconds = dayDuration - plan.siestaSeconds;
+    plan.morningDuration = litSeconds * 30 / 65;
+    plan.eveningDuration = litSeconds - plan.morningDuration;
+
+    // A block shorter than its shaped total compresses its ramps proportionally.
+    float f = (float)plan.morningDuration / (float)SCHEDULE_MORNING_SHAPED_SECONDS;
+    if (f > 1.0f) f = 1.0f;
+    plan.morningBoundaries[0] = 0;
+    plan.morningBoundaries[1] = (long)(SCHEDULE_DAWN_SECONDS * f);
+    plan.morningBoundaries[2] = (long)((SCHEDULE_DAWN_SECONDS + SCHEDULE_SUNRISE_SECONDS) * f);
+    plan.morningBoundaries[3] = plan.morningDuration - (long)(SCHEDULE_MORNING_TAPER_SECONDS * f);
+    plan.morningBoundaries[4] = plan.morningDuration;
+    enforceBoundaryOrder(plan.morningBoundaries, PRO_SCHEDULE_MORNING_PHASES_COUNT + 1);
+
+    f = (float)plan.eveningDuration / (float)SCHEDULE_EVENING_SHAPED_SECONDS;
+    if (f > 1.0f) f = 1.0f;
+    long fallPlusDusk = (long)((SCHEDULE_FALL_SECONDS + SCHEDULE_DUSK_SECONDS) * f);
+    plan.eveningBoundaries[0] = 0;
+    plan.eveningBoundaries[1] = (long)(SCHEDULE_AWAKENING_SECONDS * f);
+    plan.eveningBoundaries[2] = (long)((SCHEDULE_AWAKENING_SECONDS + SCHEDULE_RISE_SECONDS) * f);
+    plan.eveningBoundaries[3] = plan.eveningDuration - fallPlusDusk;
+    plan.eveningBoundaries[4] = plan.eveningBoundaries[3] + (long)(SCHEDULE_FALL_SECONDS * f);
+    plan.eveningBoundaries[5] = plan.eveningDuration;
+    enforceBoundaryOrder(plan.eveningBoundaries, PRO_SCHEDULE_EVENING_PHASES_COUNT + 1);
+}
+
+void LightingController::runScheduler(long nowSeconds, long startSeconds, long stopSeconds,
+                                      float coldStartPercent) {
+    long totalDuration = stopSeconds - startSeconds;
+    if (totalDuration <= 0) {
+        mainState = MainState::OFF;
+        scheduleTargetPower = 0;
+        scheduleTargetSystemPower = 0;
+        scheduleTargetBallastMask = 0;
+        currentPhaseName = "Off";
+        return;
+    }
+
+    BlockPlan plan;
+    buildBlockPlan(totalDuration, plan);
+    cachedMorningDuration = plan.morningDuration;
+    cachedSiestaSeconds = plan.siestaSeconds;
+
+    long siestaStartSeconds = startSeconds + plan.morningDuration;
+    long siestaEndSeconds = siestaStartSeconds + plan.siestaSeconds;
 
     if (nowSeconds < startSeconds || nowSeconds >= stopSeconds) {
         mainState = MainState::OFF;
@@ -208,81 +271,97 @@ void LightingController::runScheduler(long nowSeconds, long startSeconds, long s
         case MainState::OFF:
         case MainState::FAULT:
             scheduleTargetPower = 0;
+            scheduleTargetSystemPower = 0;
             scheduleTargetBallastMask = 0;
             currentPhaseName = (mainState == MainState::FAULT) ? "Fault" : "Off";
             break;
         case MainState::SIESTA:
             scheduleTargetPower = 0;
+            scheduleTargetSystemPower = 0;
             scheduleTargetBallastMask = 0;
             currentPhaseName = "Siesta";
             break;
         case MainState::MORNING_BLOCK:
-            processActiveBlock(startSeconds, siestaStartSeconds - startSeconds,
+            processActiveBlock(startSeconds, plan.morningBoundaries,
                                PRO_SCHEDULE_MORNING, PRO_SCHEDULE_MORNING_PHASES_COUNT,
-                               nowSeconds, true);
+                               nowSeconds, true, coldStartPercent);
             break;
         case MainState::EVENING_BLOCK:
-            processActiveBlock(siestaEndSeconds, stopSeconds - siestaEndSeconds,
+            processActiveBlock(siestaEndSeconds, plan.eveningBoundaries,
                                PRO_SCHEDULE_EVENING, PRO_SCHEDULE_EVENING_PHASES_COUNT,
-                               nowSeconds, false);
+                               nowSeconds, false, coldStartPercent);
             break;
     }
 }
 
-void LightingController::processActiveBlock(long blockStartSeconds, long blockDuration,
+void LightingController::processActiveBlock(long blockStartSeconds, const long* boundaries,
                                             const SchedulePhase* phases, int phaseCount,
-                                            long nowSeconds, bool isMorning) {
-    if (blockDuration <= 0) return;
-    float blockProgress = (float)(nowSeconds - blockStartSeconds) / blockDuration;
+                                            long nowSeconds, bool isMorning, float coldStartPercent) {
+    long offset = nowSeconds - blockStartSeconds;
+    if (offset < 0) return;
 
+    // Half-open [b_i, b_i+1) intervals, the last one inclusive. A zero-length
+    // segment is never selected here, so no progress division by zero is possible.
+    int index = -1;
     for (int i = 0; i < phaseCount; i++) {
-        const SchedulePhase& phase = phases[i];
-        if (blockProgress >= phase.startPercent && blockProgress <= phase.endPercent) {
-            currentPhaseName = phase.name;
-
-            float scheduleTotalSystemPower;
-            if (phase.type == PhaseType::HOLD) {
-                scheduleTotalSystemPower = phase.startPower;
-            } else {
-                float phaseDurationPercent = phase.endPercent - phase.startPercent;
-                float progress = (phaseDurationPercent <= 0) ? 1.0f : (blockProgress - phase.startPercent) / phaseDurationPercent;
-                float rampProgress = progress;
-
-                if (phase.type == PhaseType::RAMP_QUAD_IN) { rampProgress = progress * progress; }
-                else if (phase.type == PhaseType::RAMP_QUAD_OUT) { rampProgress = 1.0f - (1.0f - progress) * (1.0f - progress); }
-                scheduleTotalSystemPower = phase.startPower + (phase.endPower - phase.startPower) * rampProgress;
-            }
-
-            scheduleTargetBallastMask = selectOptimalMask(scheduleTotalSystemPower, isMorning);
-
-            // Warm-hold: if current tubes are warm and can sustain warm MIN,
-            // keep them even if selectOptimalMask suggests fewer (smoother ramp-down)
-            bool warm = tubesAreWarm();
-            int currentTubes = countTubesInMask(currentBallastMask);
-            int targetTubes = countTubesInMask(scheduleTargetBallastMask);
-            if (warm && currentTubes > 0 && targetTubes < currentTubes) {
-                float perTubeWithCurrent = (scheduleTotalSystemPower * 5.0f) / currentTubes;
-                if (perTubeWithCurrent >= MIN_WARM_PER_TUBE_POWER) {
-                    scheduleTargetBallastMask = currentBallastMask;
-                }
-            }
-
-            int tubesInMask = countTubesInMask(scheduleTargetBallastMask);
-            if (tubesInMask > 0) {
-                float perTubePower = (scheduleTotalSystemPower * 5.0f) / tubesInMask;
-                scheduleTargetPower = constrain(perTubePower, 0.0f, 100.0f);
-                if (scheduleTotalSystemPower > 0.0f) {
-                    float activeMin = warm ? MIN_WARM_PER_TUBE_POWER : MIN_COLD_PER_TUBE_POWER;
-                    scheduleTargetPower = max(scheduleTargetPower, activeMin);
-                }
-            } else {
-                scheduleTargetPower = 0;
-            }
-
-            phaseEndSeconds = blockStartSeconds + (long)(phase.endPercent * blockDuration);
-            return;
+        if (offset >= boundaries[i] && offset < boundaries[i + 1]) {
+            index = i;
+            break;
         }
     }
+    if (index < 0) index = phaseCount - 1;
+
+    const SchedulePhase& phase = phases[index];
+    currentPhaseName = phase.name;
+
+    long phaseSpan = boundaries[index + 1] - boundaries[index];
+    float progress = 1.0f;
+    if (phaseSpan > 0) {
+        progress = (float)(offset - boundaries[index]) / (float)phaseSpan;
+        progress = constrain(progress, 0.0f, 1.0f);
+    }
+
+    float rampProgress = progress;
+    if (phase.type == PhaseType::RAMP_QUAD_IN) {
+        rampProgress = progress * progress;
+    } else if (phase.type == PhaseType::RAMP_QUAD_OUT) {
+        rampProgress = 1.0f - (1.0f - progress) * (1.0f - progress);
+    } else if (phase.type == PhaseType::HOLD) {
+        rampProgress = 0.0f;
+    }
+
+    float startPower = phaseStartPower(phase, coldStartPercent);
+    float endPower = phaseEndPower(phase, coldStartPercent);
+    float systemPower = startPower + (endPower - startPower) * rampProgress;
+
+    scheduleTargetBallastMask = selectOptimalMask(systemPower, isMorning, coldStartPercent);
+
+    // Warm-hold: if current tubes are warm and can sustain warm MIN,
+    // keep them even if selectOptimalMask suggests fewer (smoother ramp-down)
+    bool warm = tubesAreWarm();
+    int currentTubes = countTubesInMask(currentBallastMask);
+    int targetTubes = countTubesInMask(scheduleTargetBallastMask);
+    if (warm && currentTubes > 0 && targetTubes < currentTubes) {
+        float perTubeWithCurrent = (systemPower * 5.0f) / currentTubes;
+        if (perTubeWithCurrent >= MIN_WARM_PER_TUBE_POWER) {
+            scheduleTargetBallastMask = currentBallastMask;
+        }
+    }
+
+    int tubesInMask = countTubesInMask(scheduleTargetBallastMask);
+    if (tubesInMask > 0) {
+        float perTubePower = constrain((systemPower * 5.0f) / tubesInMask, 0.0f, 100.0f);
+        if (systemPower > 0.0f) {
+            float activeMin = warm ? MIN_WARM_PER_TUBE_POWER : coldStartPercent;
+            perTubePower = max(perTubePower, activeMin);
+        }
+        scheduleTargetPower = perTubePower;
+    } else {
+        scheduleTargetPower = 0.0f;
+    }
+
+    scheduleTargetSystemPower = (systemPower > 0.0f) ? systemPower : 0.0f;
+    phaseEndSeconds = blockStartSeconds + boundaries[index + 1];
 }
 
 void LightingController::manageTransitions() {
@@ -299,42 +378,28 @@ void LightingController::manageTransitions() {
 
     switch(transitionState) {
         case TransitionState::START_TRANSITION:
-            targetPowerPercent = scheduleTargetPower;
+            targetPowerPercent = currentMaskTargetPower();
             transitionStartTime = millis();
-            stabilityWindowStart = 0;
-            transitionState = TransitionState::WAIT_FOR_DIM;
+            resetSettleGate();
+            transitionState = TransitionState::WAIT_FOR_SETTLE;
             break;
 
-        case TransitionState::WAIT_FOR_DIM:
+        case TransitionState::WAIT_FOR_SETTLE:
             // Track schedule changes: target may shift during slow ramp (schedule is a live ramp)
-            targetPowerPercent = scheduleTargetPower;
+            targetPowerPercent = currentMaskTargetPower();
 
             // Block while 1-10V circuit is warming up: feedback unreliable, output not yet driven
             if (transformerOn && (millis() - transformerOnTime < TRANSFORMER_WARMUP_MS)) {
-                stabilityWindowStart = 0;
-                transitionStartTime = millis(); // keep timeout reset while blocked
-                break;
-            }
-            // When adding ballasts: block until target reaches cold-start minimum.
-            // New tubes need reliable arc ignition - warm MIN is insufficient.
-            if ((scheduleTargetBallastMask & ~currentBallastMask) != 0 &&
-                    targetPowerPercent < MIN_COLD_PER_TUBE_POWER) {
-                stabilityWindowStart = 0;
+                resetSettleGate();
                 transitionStartTime = millis(); // keep timeout reset while blocked
                 break;
             }
 
-            if (abs(currentPowerPercent - targetPowerPercent) < STABILIZATION_THRESHOLD) {
-                if (stabilityWindowStart == 0) stabilityWindowStart = millis();
-                if (millis() - stabilityWindowStart >= STABILITY_WINDOW_MS) {
-                    stabilityWindowStart = 0;
-                    transitionState = TransitionState::SWITCH_BALLAST;
-                }
-            } else {
-                stabilityWindowStart = 0;
-            }
-            if (elapsed > TRANSITION_STABILIZE_TIMEOUT) {
-                stabilityWindowStart = 0;
+            if (settleGateConverged()) {
+                resetSettleGate();
+                transitionState = TransitionState::SWITCH_BALLAST;
+            } else if (elapsed > TRANSITION_STABILIZE_TIMEOUT) {
+                resetSettleGate();
                 transitionState = TransitionState::SWITCH_BALLAST;
             }
             break;
@@ -353,34 +418,30 @@ void LightingController::manageTransitions() {
             }
 
             setBallasts(nextMask);
-            // New ballasts start at current outputPercent, which equals scheduleTargetPower
-            // we stabilized at in WAIT_FOR_DIM - no lumen compensation needed.
+            // The new ballasts start at the output level the current mask settled at,
+            // which is exactly where the new mask needs them - no lumen compensation.
             transitionState = TransitionState::RAMP_UP;
             transitionStartTime = millis();
-            lastBallastSwitchTime = millis();
+            if (to_add) lastBallastSwitchTime = millis();  // only a strike restarts the warm clock
             break;
         }
 
         case TransitionState::RAMP_UP:
-            targetPowerPercent = scheduleTargetPower;
+            targetPowerPercent = (currentBallastMask == scheduleTargetBallastMask) ? scheduleTargetPower : currentMaskTargetPower();
             transitionState = TransitionState::WAIT_FOR_BRIGHT;
             transitionStartTime = millis();
+            resetSettleGate();
             break;
 
         case TransitionState::WAIT_FOR_BRIGHT:
             // Track schedule changes during stabilization wait
-            targetPowerPercent = scheduleTargetPower;
-            if (abs(currentPowerPercent - targetPowerPercent) < STABILIZATION_THRESHOLD) {
-                if (stabilityWindowStart == 0) stabilityWindowStart = millis();
-                if (millis() - stabilityWindowStart >= STABILITY_WINDOW_MS) {
-                    stabilityWindowStart = 0;
-                    transitionState = TransitionState::FINISH_TRANSITION;
-                }
-            } else {
-                stabilityWindowStart = 0;
-            }
-            if (elapsed > TRANSITION_STABILIZE_TIMEOUT) {
-                stabilityWindowStart = 0;
+            targetPowerPercent = (currentBallastMask == scheduleTargetBallastMask) ? scheduleTargetPower : currentMaskTargetPower();
+
+            if (settleGateConverged()) {
+                resetSettleGate();
+                transitionState = TransitionState::FINISH_TRANSITION;
+            } else if (elapsed > TRANSITION_STABILIZE_TIMEOUT) {
+                resetSettleGate();
                 transitionState = TransitionState::FINISH_TRANSITION;
             }
             break;
@@ -397,6 +458,34 @@ void LightingController::manageTransitions() {
 
         case TransitionState::IDLE: break;
     }
+}
+
+void LightingController::resetSettleGate() {
+    settleWindowStart = millis();
+    settleWindowPeak = 0.0f;
+    settlePreviousPeak = 100.0f;  // first window has no predecessor: always counts as shrinking
+    settleConvergeCount = 0;
+}
+
+// The 1-10V loop never reaches zero error by design: the feedback line sits behind a
+// capacitor discharge gate, so the reading ripples, the capacitor never settles to a
+// quiet state and the regulator keeps correcting forever. Convergence is therefore
+// judged on error-envelope shrinkage between windows, never on absolute error.
+bool LightingController::settleGateConverged() {
+    float error = fabs(currentPowerPercent - targetPowerPercent);
+    if (error > settleWindowPeak) settleWindowPeak = error;
+    if (millis() - settleWindowStart < TRANSITION_SETTLE_WINDOW_MS) return false;
+
+    bool shrunk = (settleWindowPeak <= settlePreviousPeak + TRANSITION_SETTLE_SHRINK_TOLERANCE);
+    if (!shrunk || settleWindowPeak > TRANSITION_SETTLE_PEAK_CEILING) {
+        settleConvergeCount = 0;
+    } else {
+        settleConvergeCount++;
+    }
+    settlePreviousPeak = settleWindowPeak;
+    settleWindowStart = millis();
+    settleWindowPeak = 0.0f;
+    return settleConvergeCount >= TRANSITION_SETTLE_CONSECUTIVE_WINDOWS;
 }
 
 void LightingController::setBallasts(uint8_t mask) {
