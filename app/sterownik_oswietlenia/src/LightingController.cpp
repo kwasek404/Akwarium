@@ -24,6 +24,7 @@ void LightingController::update(time_t now, const Settings& settings) {
 
     if (overrideEnabled) {
         softStartActive = false;
+        softStartRequested = false;
         transitionState = TransitionState::IDLE;
         transitionTimedOut = false;
         transitionFromCold = false;
@@ -67,25 +68,39 @@ void LightingController::update(time_t now, const Settings& settings) {
         cachedNowSeconds = nowSeconds;
         cachedStartSeconds = startSeconds;
         cachedStopSeconds = stopSeconds;
-        runScheduler(nowSeconds, startSeconds, stopSeconds, (float)settings.coldStartPercent);
 
+        // Soft start scales the system power before the mask is chosen, so the mask
+        // grows with the ramp instead of closing relays at a near-zero dim level.
         if (firstUpdate) {
             firstUpdate = false;
-            if (scheduleTargetPower > 0) {
-                triggerSoftStart();
+            triggerSoftStart();
+        }
+        if (softStartRequested) {
+            softStartRequested = false;
+            // F3: a ramp only earns its keep from the dark. While a mask is lit the
+            // schedule target is followed directly, so a time or timer edit never
+            // sheds the mask to 0 and rebuilds it through a burst of relay switches.
+            softStartActive = (currentBallastMask == 0);
+            softStartBeginMs = millis();
+        }
+        float scale = 1.0f;
+        if (softStartActive) {
+            unsigned long elapsed = millis() - softStartBeginMs;
+            if (elapsed >= SOFT_START_DURATION_MS) {
+                softStartActive = false;
+            } else {
+                scale = (float)elapsed / (float)SOFT_START_DURATION_MS;
             }
         }
-    }
+        powerScale = scale;
 
-    if (softStartActive) {
-        unsigned long elapsed = millis() - softStartBeginMs;
-        if (elapsed >= SOFT_START_DURATION_MS) {
+        runScheduler(nowSeconds, startSeconds, stopSeconds, (float)settings.coldStartPercent);
+        // Nothing scheduled to light means the ramp has nothing to build. Test the
+        // main state, never the scaled mask: on the arming iteration the scale is
+        // still 0, so a lit phase also yields mask 0 and must not cancel the ramp.
+        if (softStartActive && mainState != MainState::MORNING_BLOCK &&
+            mainState != MainState::EVENING_BLOCK) {
             softStartActive = false;
-        } else {
-            float ramp = (float)elapsed / SOFT_START_DURATION_MS;
-            scheduleTargetPower *= ramp;
-            // Keep the transition target consistent with the light level actually produced.
-            scheduleTargetSystemPower *= ramp;
         }
     }
 
@@ -95,8 +110,7 @@ void LightingController::update(time_t now, const Settings& settings) {
 }
 
 void LightingController::triggerSoftStart() {
-    softStartActive = true;
-    softStartBeginMs = millis();
+    softStartRequested = true;
 }
 
 bool LightingController::isTransformerOn() const { return transformerOn; }
@@ -351,6 +365,7 @@ void LightingController::processActiveBlock(long blockStartSeconds, const long* 
     float startPower = phaseStartPower(phase, coldStartPercent);
     float endPower = phaseEndPower(phase, coldStartPercent);
     float systemPower = startPower + (endPower - startPower) * rampProgress;
+    systemPower *= powerScale;
 
     scheduleTargetBallastMask = selectOptimalMask(systemPower, isMorning, coldStartPercent);
 
@@ -492,7 +507,6 @@ void LightingController::manageTransitions() {
 
             if (settleGateConverged()) {
                 resetSettleGate();
-                transitionTimedOut = false;
                 transitionState = TransitionState::FINISH_TRANSITION;
             } else if (elapsed > TRANSITION_SETTLE_TIMEOUT_MS) {
                 resetSettleGate();
@@ -507,7 +521,8 @@ void LightingController::manageTransitions() {
                     transitionState = TransitionState::START_TRANSITION;
                 }
             } else {
-                transitionTimedOut = false; // the visible timeout ends with the transition
+                // A timeout latched here survives until the next transition starts or
+                // the override clears it, so the banner stays readable.
                 transitionState = TransitionState::IDLE;
             }
             break;
@@ -544,6 +559,7 @@ void LightingController::setBallasts(uint8_t mask) {
     digitalWrite(SWITCH_BALLAST_2_PIN, (mask & BALLAST_2) ? LOW : HIGH);
     digitalWrite(SWITCH_BALLAST_3_PIN, (mask & BALLAST_3) ? LOW : HIGH);
     currentBallastMask = mask;
+    ballastSwitched = true;
 }
 
 int LightingController::countTubesInMask(uint8_t mask) const {
@@ -585,6 +601,8 @@ void LightingController::manageTransformer() {
     }
 }
 
+// Feed-forward from the measured transfer does the work, the time-based trim only
+// corrects the residual near the target, so the loop rate no longer matters.
 void LightingController::regulateOutputVoltage() {
     currentPowerPercent = getFeedbackVoltagePercent();
     unsigned long nowMs = millis();

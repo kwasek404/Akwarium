@@ -17,9 +17,10 @@ The **cold-start setting** (menu, default 50%) defines the minimum per-tube powe
 
 The system features:
 - **Smooth Ballast Switching:** Before adding a ballast the controller drives the shared 1-10V control down to the level the new tubes must strike at (the cold-start floor) and waits for the feedback to actually settle there, so the relay closes from a known state and there is no overshoot afterwards. The existing tubes dim for roughly 15-25 seconds first, then the light steps up to the scheduled level.
+- **Soft Start:** After a power-up in the middle of a lit phase, the fixture ramps up from the dark over 2 minutes. A time-set or timer edit during a lit phase steps straight to the new schedule target instead of dimming the whole fixture first.
 - **Quadratic Ramps:** "Ease-in" and "ease-out" light changes for more natural and organic dawn/dusk effects.
 - **Fault Detection:** Automatically detects if the 1-10V control circuit fails and safely shuts down the ballasts.
-- **Error Banner:** any hardware fault or ballast-transition timeout shows a full-screen ERROR with its cause, and the backlight blinks until you press any button.
+- **Error Banner:** any hardware fault, ballast-transition timeout or unverified RTC shows a full-screen ERROR with its cause (`FAULT - RESET`, `TRANS TIMEOUT` or `RTC UNVERIFIED`), and the backlight blinks until you press any button.
 - **System Power Logic:** The schedule defines the desired **Total System Power** (as a % of all 5 tubes). The controller intelligently calculates the required per-ballast power to achieve this target, with a safety clamp at 100%.
 - **Dynamic Ballast Selection:** The schedule defines only power curves - ballast masks are computed at runtime using the minimum number of tubes needed, with every added ballast igniting exactly at the cold-start floor. This maximizes total tube-hours (tube lifetime).
 - **Daily B1/B2 Rotation:** The "primary pair" (the two-tube stage between the single dawn/dusk tube and full output) alternates daily between B1 and B2, illuminating different aquarium zones on alternating days.
@@ -73,12 +74,12 @@ If you change the photoperiod, move the CO2 window with it: start 2 hours before
 
 ## DS1302 RTC Reliability
 
-The DS1302 RTC module loses time when power is cut while a transaction with it is in progress - reads and writes both trigger the reset; with the bus idle at power-off the RTC survives on battery and keeps time. Multiple hardware and software defense layers have been implemented.
+The DS1302 has no defined power-on register state, and its write-protect bit is undefined at power-up: a burst write while WP is set is a silent no-op. With a healthy backup cell the part keeps the time across power-off; with a dead or missing cell the registers are undefined. The firmware therefore trusts the time only after a boot validation and a verified time-set. Multiple hardware and software layers are implemented.
 
 ### Current Hardware Modifications
 
-**Power supply** (done):
-- RTC Vcc rewired from 5V to Arduino's 3.3V regulator (filters transformer transients)
+**Power supply** (required):
+- RTC Vcc on the Arduino 5V rail, not 3.3V: the DS1302 datasheet specifies no VOH at 3.3V, and the ATmega input threshold is 0.6 x VCC, so on the 5.05V rail the 3.3V high level has no guaranteed margin. At 5V the part drives about 4.6V against a 3.0V threshold.
 - 220uF electrolytic capacitor on Vcc/GND at the module
 
 **Signal line filtering** (done):
@@ -86,36 +87,18 @@ The DS1302 RTC module loses time when power is cut while a transaction with it i
 - 10k pull-down resistors on CE, SCLK, and I/O (forces LOW when ATmega pins float)
 - 100nF bypass capacitor on CE/GND (on the module)
 
-**Pending** (parts on order):
-- 1N5819 Schottky diode in series on Vcc to block reverse current during power-off
-
-### Pending Modification - Schottky Diode
-
-When the 1N5819 arrives, solder it in series on the Vcc line:
-
-```
-                        1N5819
-                   (stripe toward RTC)
-
-Arduino 3.3V ------|>|------+------ Vcc DS1302 module
-                            |
-                          [220uF]
-                          + |  -
-                            |
-Arduino GND ----------------+------ GND DS1302 module
-```
-
-The Schottky diode blocks reverse current when power drops, preventing the capacitor and RTC from discharging back through the falling 3.3V rail. DS1302 operates from 2.0V minimum - 3.3V minus 0.3V diode drop = 3.0V, well within spec.
+**Not to be fitted**:
+- The planned 1N5819 Schottky in series on Vcc must NOT be fitted. It would drop VCC2 to about 3.0V, below the ~3.03V read threshold of the ATmega input, turning an intermittent read failure into a permanent one. At 5V VCC2 the diode is unnecessary: VCC2 stays above VCC1 + 0.2V, so the part runs from the rail and the cell is not loaded.
 
 ### Software Defenses
 
-1. **Minimal bus access**: the DS1302 is read only at boot and written only during explicit user time-set; normal operation runs on the ATmega's own clock, so the bus is silent when power is cut
-2. **Boot quorum**: 7 reads with 30ms spacing, requires 3+ to agree within +-2 seconds; every reading is validated (year/month/day/hour/min/sec ranges)
-3. **Fail-soft on quorum failure**: the schedule continues on the last raw reading (a phase-shifted light cycle) so an unattended aquarium keeps its light; the Info screen shows a `*` next to the time until a verified time-set
-4. **Verified time-set**: the time-set write is read back and retried once; the `*` clears only when the read-back matches within +-2 seconds
+1. **Minimal bus access**: the DS1302 is read only at boot and written only during an explicit user time-set; normal operation runs on the ATmega's own clock, so the bus is silent when power is cut
+2. **Boot validation**: 7 reads with 30ms spacing require 3+ to agree within +-2 seconds with every field range-checked; a 1.2s ticking check requires the seconds to advance; and a validity marker in the battery-backed DS1302 RAM (0xC0=0x5A, 0xC1=0xA5) is required. The time is trusted only when all four conditions hold: the validity marker is present, the clock started cleanly, the read quorum reached 3+ agreements, and the ticking check passed.
+3. **Untrusted fallback**: when the marker is absent, the clock start failed, the quorum fails or the clock does not tick, the system runs a deterministic default of 2000-01-01 00:00:00 UTC (the pre-dawn OFF state, so the day still has a light cycle) and shows the `*`. The marker is written only by a verified time-set, so the first boot after flashing this firmware requires one time-set.
+4. **Verified time-set**: the WP bit is cleared and read back (bit 7 must be 0) before the burst; the burst is followed by a WP restore and read-back; the time is verified with 5 reads and 3 within +-2s, with one retry; success writes the RAM marker. The `*` clears only then.
 5. **No automatic writes**: RTC is never written to in the main loop, only during explicit user time-set
-6. **EMI handling**: relay switching events reinit the LCD after a 100ms settle
-7. **Write Protect**: WP bit kept enabled, only cleared during user time-set operations
+6. **EMI handling**: a transformer switch reinitializes the LCD fully after a 100ms settle; a ballast switch uses the cheap reinitialization without the 1.05s init delays. Both first run the 9-clock I2C bus recovery with the TWI peripheral disabled, and the Wire library has a 25ms timeout.
+7. **Write Protect**: the WP bit is re-enabled and read back after every time-set. Its initial power-on state is undefined, so the firmware never assumes it.
 
 ### Fallback Plan - I2C RTC
 

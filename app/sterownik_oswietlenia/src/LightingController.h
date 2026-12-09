@@ -32,6 +32,7 @@ public:
     uint8_t     getErrorFlags() const;
 
     bool        relaySwitched = false;
+    bool        ballastSwitched = false;
     bool        overrideEnabled = false;
     uint8_t     overridePowerPercent = 0;
 
@@ -105,8 +106,10 @@ private:
     bool          transitionFromCold = false; // first strike of a sequence skips the post-switch gate
 
     bool          softStartActive = false;
+    bool          softStartRequested = false;
     unsigned long softStartBeginMs = 0;
     bool          firstUpdate = true;
+    float         powerScale = 1.0f;
 
     // Day budget: block durations plus phase boundaries in seconds from the start
     // of each block. Index 0 is the block start, the last entry is its end.

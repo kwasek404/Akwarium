@@ -47,7 +47,7 @@ const unsigned long BUTTON_DEBOUNCE_DELAY = 50; // ms
 const unsigned long LONG_PRESS_DELAY = 500; // ms to trigger a long press
 const unsigned long HOLD_REPEAT_DELAY = 150; // ms between repeats when holding
 const unsigned long SEQUENTIAL_SWITCH_DELAY_MS = 1000; // 1 second between switching ballasts
-const unsigned long SOFT_START_DURATION_MS = 120000UL; // 2 min ramp on boot/time-jump into active period
+const unsigned long SOFT_START_DURATION_MS = 120000UL; // 2 min ramp, only when starting from the dark (no ballast lit)
 const unsigned long FAN_COOLDOWN_MS = 300000UL; // 5 minutes cooldown after lights off
 const unsigned long TRANSFORMER_WARMUP_MS = 1500; // 1.5s for 1-10V circuit stabilization
 

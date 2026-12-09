@@ -271,10 +271,13 @@ class virtuabotixRTC  {                                                         
     void _DS1302_stop(void);                                   // Function to help stop the communication//|
     uint8_t _DS1302_toggleread( void);                         // Function to help read byte with bit    //|
     void _DS1302_togglewrite( uint8_t data, uint8_t release);  // Function to help wrtie byte with bit   //|
-    void setDS1302Time(uint8_t seconds, uint8_t minutes,       // This function sets the time on the     //|
-                       uint8_t hours, uint8_t dayofweek,       // DS1302                                 //|
+    bool setDS1302Time(uint8_t seconds, uint8_t minutes,       // Writes the time, false when WP fails  //|
+                       uint8_t hours, uint8_t dayofweek,       //                                        //|
                        uint8_t dayofmonth, uint8_t month,                                                //|
                        int year);                                                                        //|
+    bool DS1302_writeProtect(bool enable);                     // Sets WP and verifies the read-back     //|
+    bool DS1302_ramRead(uint8_t address, uint8_t& value);      // Reads one RAM byte                     //|
+    bool DS1302_ramWrite(uint8_t address, uint8_t value);      // Writes one RAM byte, verifies it       //|
     void begin();                                              // Initialize DS1302 (call from setup())  //|
     void updateTime();                                         // This function simply updates the time  //|
                                                                                                          //|
@@ -289,6 +292,7 @@ class virtuabotixRTC  {                                                         
     uint8_t dayofmonth;                                                                                  //|
     uint8_t month;                                                                                       //|
     int year;                                                                                            //|
+    bool clockStartFault = false;                              // CH was set or the clear failed         //|
 };                                                                                                       //|
                                                                                                          //|
 //=======================================================================================================//|

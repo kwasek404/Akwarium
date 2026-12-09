@@ -56,7 +56,7 @@ app/sterownik_oswietlenia/
 
 `env:bench` is a permanent hardware diagnostics harness, built from `src/Bench.cpp` under `#ifdef BENCH_MODE`. The production env never references it: `Bench.cpp` compiles to an empty translation unit and the production `firmware.hex` must stay byte-identical after any bench change. Verify that with a clean build plus `sha256sum` before and after.
 
-The bench does not start the LCD, RTC or UI. It boots with every relay off and PWM at logical 0, prints a menu and waits for a key. Nothing is energized until a key arrives, and `x` aborts back to that safe state.
+The bench links the DS1302 driver directly for the RTC diagnostic (test 8) but does not start the LCD, the UI or the TimeController. It boots with every relay off and PWM at logical 0, prints a menu and waits for a key. Nothing is energized until a key arrives, and `x` aborts back to that safe state.
 
 ```bash
 cd app/sterownik_oswietlenia
@@ -69,10 +69,11 @@ Tests, keyed from the serial menu:
 - `1` SWEEP: static duty -> control-voltage transfer, all five tubes 0..100 up and down, then B3 only 0..60 up.
 - `2` STEPS: open-loop step responses (0->50, 50->100, 100->50, 50->10, 10->0), 100 Hz for 20 s.
 - `3` RIPPLE: fixed 50%, 200 Hz for 10 s, plus min/max/mean/std.
-- `4` WARMUP: transformer off 60 s, then on at duty 50, sampled for 30 s.
+- `4` WARMUP: transformer off 60 s, then on at duty 50, sampled for 30 s. The summary row reports min/max/mean/stddev (`WARMUPSUM`) rather than time-to-threshold, and the 50%/90% crossings are derived from the unchanged raw `WARMUP` rows.
 - `5` LOOPRATE: loop iterations per second.
 - `6` CLOSED: closed-loop step response through the real `LightingController` override path.
 - `7` REPLAY: real 08:00-20:00 schedule around the 1->3 (08:18:40) and 3->5 (15:29:53) joins, run at 1:1 time.
+- `8` RTC: raw clock bursts, the seconds probe, the WP state and the WP-clear read-back, a fixed-time write and read-back, the validity marker, and a `WP_OK`/`WP_STUCK` plus `WRITE_OK`/`WRITE_FAIL` verdict. The original RAM marker pair at `0xC0`/`0xC1` is read before the test and restored after it (`RTCRAM,before,...` and `RTCRESTORE,...`), so a bench run does not forge the production validity marker.
 - `a` runs 1-5 in order, `?` help, `x` abort.
 
 Output is line-oriented CSV stamped with `#BENCH v1`. Every test opens with `#TEST <name>` and closes with `END,<name>`, and `a` closes with `END,ALL`. Column layouts are declared in `#FIELDS` where a row is not self-describing. The raw-loop tests carry the raw ADC so the measurement can be recalibrated offline instead of trusting the assumed 5.0 V reference, while the closed-loop and replay tests carry the measured percent and the commanded duty.
@@ -85,7 +86,7 @@ Constraints: the harness is measurement code, not production logic. Do not move 
 
 ### Main Loop
 
-`loop()` runs continuously: reads the ATmega-tracked UTC time (`nowUTC()` never touches the RTC) -> converts to local -> updates `LightingController` -> if the relay-switch EMI flag is set, reinits the LCD after a 100ms settle -> updates `DisplayController` (backlight timeout) -> updates `UIManager` (input + rendering).
+`loop()` runs continuously: reads the ATmega-tracked UTC time (`nowUTC()` never touches the RTC) -> converts to local -> updates `LightingController` -> if the transformer relay switched, reinits the LCD after a 100ms settle, and if a ballast relay switched, runs the cheap LCD reinitialization -> updates `DisplayController` (backlight timeout) -> updates `UIManager` (input + rendering).
 
 ### LightingController - Two Nested State Machines
 
@@ -101,7 +102,7 @@ The schedule defines **Total System Power** as a percentage of all 5 tubes at fu
 perTubePower = (scheduleTotalSystemPower * 5.0) / tubesInMask
 ```
 
-The voltage loop is **feed-forward plus a slow trim**, not a per-iteration proportional loop. The measured actuator transfer is `pct = 1.320*duty - 14.42` (duty 20..90, R^2 0.9993), so the forward path sets `duty = 10.9 + 0.758*target` directly and a time-based trim (`0.06` per second, bounded to `+-8` percent, deadband `0.8`, active band `8`, and only while the feedback moves slower than `0.5` percent per second) corrects the residual. Because the trim is expressed per second, the loop iteration rate does not affect the gain. The PWM output is **inverted** (`ANALOG_WRITE_RESOLUTION - pwm`).
+The voltage loop is **feed-forward plus a slow trim**, not a per-iteration proportional loop. The measured actuator transfer is `pct = 1.320*duty - 14.42` (duty 20..90, R^2 0.9993), so the forward path sets `duty = 10.9 + 0.758*target` directly and a time-based trim (`0.10` per second, bounded to `+-8` percent, deadband `0.8`, active band `8`, and only while the feedback moves slower than `0.5` percent per second) corrects the residual. Because the trim is expressed per second, the loop iteration rate does not affect the gain. The PWM output is **inverted** (`ANALOG_WRITE_RESOLUTION - pwm`).
 
 ### Ballast Mask System
 
@@ -124,14 +125,14 @@ Both blocks start and end on **B3 solo** (single Grolux). The warm-pair evening 
 
 - **Relays are active LOW**: `digitalWrite(pin, LOW)` turns a ballast ON. The constructor sets all relay pins HIGH (off) as the safe default.
 - **PWM output is inverted**: Higher `outputVoltage` value means the analog write gets a *lower* value (`255 - outputVoltage`), which maps to higher voltage on the 1-10V circuit.
-- **Transformer pin** (`SWITCH_TRANSFORMER_PIN`, pin 2) powers the 1-10V control circuit. It is activated in `begin()` after a 1-second hardware stabilization delay in `setup()`. It must be on before any ballast switching makes sense.
+- **Transformer pin** (`SWITCH_TRANSFORMER_PIN`, pin 2) powers the 1-10V control circuit. `setup()` leaves it off (pin HIGH) and `manageTransformer()` energizes it in the main loop. It must be on before any ballast switching makes sense.
 - **Voltage feedback** uses a voltage divider on `A2`, reading 0-10V mapped to 0-5V ADC range. The `getFeedbackVoltagePercent()` formula: `(ADC / 1023 * 5.0 * 2.0 - 1.0) * (100.0 / 9.0)` maps the 1-10V range to 0-100%.
 - **Measured actuator range**: duty below 11 reads 0 percent (the output floor is about 0.5 V, below the 1 V offset in the formula) and duty above about 87 clips at 100 percent (ADC saturates at 10 V). The feed-forward mapping keeps the commanded duty inside the linear span by construction.
-- **EEPROM addresses 0-4** are used for settings. Adding new persistent settings must use addresses >= 5.
+- **EEPROM addresses 0-5** are used for settings. Adding new persistent settings must use addresses >= 6.
 - **DS1302 signal line filtering**: All three signal lines (CE, SCLK, I/O) have 220 ohm series resistors to suppress EMI-induced transients from transformer/starter cables. CE has 10k pull-down + 100nF cap on the module. SCLK and I/O have 10k pull-downs to force LOW when ATmega pins float (reset, boot, brownout).
-- **DS1302 power supply**: Fed from Arduino's 3.3V regulator (not 5V) with a 220uF electrolytic on Vcc/GND at the module. Pending: 1N5819 Schottky diode in series on Vcc to block reverse current during power-off, ensuring clean battery switchover (parts on order). The 3.3V regulator filters transformer PSU transients that previously caused DS1302 resets on cold boot.
-- **DS1302 Write Protect**: WP bit (register 0x8E) is kept enabled (WP=1) as default state. Only cleared momentarily during explicit user time-set operations. WP is battery-backed, protecting clock registers from spurious writes during power transients.
-- **12V relay EMI**: The transformer relay (pin 2) generates inductive kickback on switching that can corrupt DS1302 reads and LCD HD44780 controller. Software mitigation: the LCD is reinitialized after a 100ms settle time (no runtime RTC reads exist to corrupt - see RTC Reliability).
+- **DS1302 power supply**: Must be fed from the Arduino 5V rail, not the 3.3V rail, with a 220uF electrolytic on Vcc/GND at the module. The datasheet specifies no VOH at 3.3V and the ATmega's VIH is 0.6 x VCC, so on the 5.05V rail the 3.3V high level has no guaranteed margin; at 5V VCC2 the part drives about 4.6V against a 3.0V threshold. Do not fit the planned 1N5819: it would drop VCC2 to about 3.0V, below the read threshold. The 220uF and the 220R series resistors still filter the transformer PSU transients.
+- **DS1302 Write Protect**: WP bit (register 0x8E) is re-enabled (WP=1) after every explicit time-set, and only cleared momentarily during one. The datasheet states the initial power-on state of the WP bit is not defined, so the firmware must never assume WP is already set or already clear.
+- **12V relay EMI**: The transformer relay (pin 2) generates inductive kickback on switching that can corrupt DS1302 reads and the LCD HD44780 controller. Software mitigation: a transformer switch reinitializes the LCD fully after a 100ms settle, a ballast switch uses the cheap reinitialization, and both run the I2C bus recovery with the TWI peripheral disabled first. No runtime RTC reads exist to corrupt - see RTC Reliability.
 - **Potential I2C RTC upgrade**: If DS1302 reliability remains insufficient after all hardware mitigations, the I2C bus (A4/A5) is already available (shared with LCD at 0x27). A DS3231 or PCF8563 module can be added without rewiring - only firmware changes needed.
 
 ## Schedule Modification
@@ -148,9 +149,11 @@ Both blocks start and end on **B3 solo** (single Grolux). The warm-pair evening 
 
 **Ballast transitions.** The 1-10V line is shared, so at a mask change the light scales with the tube count and the control voltage must be pre-positioned. On an addition the controller drives the control to the new mask's per-tube level (the cold floor X at both joins) and waits for `|error| <= SETTLE_BAND_PCT` continuously for `SETTLE_DWELL_MS` before closing the relay. Consequence: the existing tubes dim first, to 10 percent system at the 1->3 join and to 30 percent at the 3->5 join, for roughly 15-25 s, then the light steps up by the tube-count ratio to exactly the schedule target with no post-switch transient. On a shed the relay opens first and the per-tube target follows. The stays-frozen pre-switch target is what makes the gate meaningful. When no ballast is lit yet, the first strike skips both the pre-position and the post-switch gate: it connects immediately and ramps, since there is no existing light to protect and the unloaded line would charge too slowly. `TRANSITION_SETTLE_TIMEOUT_MS` (90 s) remains the hard fallback and raises the ERROR banner. On a multi-ballast addition the intermediate masks hold the final per-tube level, so consecutive adds do not swing between levels.
 
+The soft start ramps only when no ballast is lit, so a cold start still ignites the first tube at the strike floor and grows the mask. A time-set or timer edit during a lit phase steps the light to the new schedule target without shedding the mask, so it never triggers a relay cascade.
+
 ## UI Structure
 
-6 screens navigated by BTN_RIGHT: Info (time + system watts + phase countdown + tube status) -> Date/Time (editable) -> Timer Start/Stop (editable) -> Timezone (toggle) -> Override (ON/OFF + power %) -> ColdStart (strike floor % + derived join thresholds). BTN_SET enters edit mode on screens 1-2, 4 and 5; BTN_RIGHT cycles edit positions; BTN_PLUS/MINUS adjust values with hold-repeat. First button press on a dark screen only wakes the backlight. A `*` next to the time on the Info screen flags a clock that was never verified against the RTC (failed boot quorum or unverified time-set). A hardware fault or a transition that hits the 90 s fallback raises a full-screen `!!! ERROR !!!` banner with the reason (`FAULT - RESET`, `TRANS TIMEOUT` or `FAULT+TIMEOUT`), the backlight blinks, and any button press acknowledges it without touching settings or navigation. The Info screen phase field always shows the real phase. The Override screen is an instant manual source: it drives the mask directly (all five tubes or none) and shares the regulator and the fault detector, but not the transition pre-position, because there is no scheduled transition to protect.
+6 screens navigated by BTN_RIGHT: Info (time + system watts + phase countdown + tube status) -> Date/Time (editable) -> Timer Start/Stop (editable) -> Timezone (toggle) -> Override (ON/OFF + power %) -> ColdStart (strike floor % + derived join thresholds). BTN_SET enters edit mode on screens 1-2, 4 and 5; BTN_RIGHT cycles edit positions; BTN_PLUS/MINUS adjust values with hold-repeat. First button press on a dark screen only wakes the backlight. A `*` next to the time on the Info screen flags a clock that was never verified against the RTC (failed boot quorum or unverified time-set). A hardware fault, a transition that hits the 90 s fallback, or an unverified or failed RTC raises a full-screen `!!! ERROR !!!` banner with the reason (`FAULT - RESET`, `TRANS TIMEOUT`, `RTC UNVERIFIED` or a combination). The backlight blinks and any button press acknowledges it without touching settings or navigation. While an edit is in progress the banner is deferred, so a SET confirmation is never swallowed; it returns when the edit ends. The Info screen phase field always shows the real phase. The Override screen is an instant manual source: it drives the mask directly (all five tubes or none) and shares the regulator and the fault detector, but not the transition pre-position, because there is no scheduled transition to protect.
 
 ## Dependencies
 
@@ -171,15 +174,16 @@ Managed via `platformio.ini`:
 
 ## RTC Reliability
 
-The DS1302 RTC is vulnerable to power transients from the transformer PSU, and it resets (loses time) when power is cut while a transaction with it is in progress - reads and writes both trigger it; an idle bus survives on battery. Multiple defense layers are implemented:
+The DS1302 has no defined power-on register state and its write-protect bit is undefined at power-up: a burst write while WP is set is a silent no-op. The battery-backed registers keep the time with a healthy cell; with a dead or missing cell they are undefined. The hardware filters below handle the transformer transients, and the software layers trust the time only after a boot validation and a verified time-set.
 
-1. **Hardware**: 3.3V supply (filtered by regulator), 220uF cap, 220R series resistors on all signal lines, 10k pull-downs on CE/SCLK/IO, CE 100nF bypass cap. Pending: 1N5819 Schottky diode on Vcc (parts on order).
+1. **Hardware**: 5V supply (not 3.3V), 220uF cap, 220R series resistors on all signal lines, 10k pull-downs on CE/SCLK/IO, CE 100nF bypass cap. Do not fit the planned 1N5819: it would drop VCC2 to about 3.0V, below the read threshold. The 3.3V rail gave no guaranteed VOH at 3.3V against the ATmega's 0.6 x VCC input threshold.
 2. **Minimal bus access**: the DS1302 is touched only at boot and on explicit user time-set. `nowUTC()` never reads the hardware - it extrapolates the ATmega clock in 1s increments (the small millis delta keeps the 49.7-day millis wrap-around harmless). Normal operation keeps the bus silent, removing the power-cut-mid-transaction failure window.
-3. **Boot quorum**: `begin()` performs 7 reads with 30ms spacing, requires 3+ to agree within +-2 seconds; every reading is BCD-validated (year 2000-2099, month 1-12, day 1-31, hour 0-23, min/sec 0-59).
-4. **Fail-soft on quorum failure**: the system continues on the last raw reading (typically a phase-shifted 24h light cycle) instead of shutting down - intentional, so an unattended aquarium keeps its light cycle. The Info screen shows a `*` next to the time (driven by `bootQuorumReached`) until a verified time-set.
-5. **Verified time-set**: `commitTimeEdit()` writes, reads back, retries once, and sets `bootQuorumReached` only when the read-back is valid and matches within +-2s; on failure the flag is cleared so the `*` warning stays visible.
+3. **Boot validation**: `begin()` validates the seconds BCD and, when CH=1, clears it with a valid value (0x00) and requires the CH read-back to be 0; `TimeController::begin()` then takes 7 reads with 30ms spacing and requires 3+ to agree within +-2s with every field range-checked, a 1.2s ticking check (the countdown chain is reset by the CH write, so the check must span more than a second), and the RAM validity marker (0xC0=0x5A, 0xC1=0xA5). The time is trusted only when the marker is valid, the clock started cleanly, the quorum passes and the clock ticks.
+4. **Untrusted fallback**: when any of those checks fails, the system runs a deterministic default of 2000-01-01 00:00:00 UTC (the pre-dawn OFF state, so the day still has a light cycle) and shows the `*`. The marker is written only by a verified time-set, so the first boot after flashing this firmware requires one time-set.
+5. **Verified time-set**: `setDS1302Time()` returns false unless the WP clear is read back (bit 7 == 0) and the WP restore is read back (bit 7 == 1); `commitTimeEdit()` then verifies with 5 reads and 3 within +-2s, retries once, and writes the RAM marker on success. `bootQuorumReached` is set only then; on failure `rtcWriteError` is set and the `*` stays.
 6. **No automatic writes**: RTC is never written to in the main loop. Only explicit user time-set operations write to DS1302. This prevents garbled reads from being written back as "corrections".
-7. **LCD EMI handling**: Relay switching events reinit the LCD after a 100ms settle (there are no runtime RTC reads to suppress).
+7. **LCD EMI handling**: a transformer switch reinits the LCD fully after a 100ms settle; a ballast switch uses the cheap `reinitLight()` (no 1.05s init delays). Both first bit-bang a 9-clock I2C bus recovery with the TWI peripheral (TWEN/TWIE) disabled, because a PCF8574 that holds SDA low is not cleared by an ATmega reset, and the Wire library runs a 25ms timeout.
+8. **Visible RTC failure**: a failed boot validation or a failed time-set read-back sets `rtcWriteError` and raises the `RTC UNVERIFIED` banner in addition to the `*` marker. The flag clears on the next time-set attempt.
 
 ## Fault Detection
 

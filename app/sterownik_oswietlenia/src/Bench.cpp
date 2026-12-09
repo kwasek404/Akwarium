@@ -3,8 +3,9 @@
 // Bench harness for the 1-10V dimming loop. Built only through [env:bench]
 // (-D BENCH_MODE). Tests 1-5 drive the control voltage and the ballast relays
 // directly, tests 6 and 7 hand the same pins to a real LightingController: test 6
-// in override, test 7 as a 1:1 replay of the daily schedule. One CSV row per
-// sample at 115200 baud.
+// in override, test 7 as a 1:1 replay of the daily schedule. Test 8 measures the
+// DS1302 on its own pins and energizes nothing. One CSV row per sample at 115200
+// baud.
 
 #include <Arduino.h>
 #include <avr/wdt.h>
@@ -15,6 +16,7 @@
 #include "LightingController.h"
 #include "Schedule.h"
 #include "Settings.h"
+#include <virtuabotixRTC.h>
 
 namespace {
 const unsigned long BENCH_BAUD = 115200UL;   // serial line carrying the CSV protocol
@@ -63,12 +65,35 @@ const time_t REPLAY_MIDNIGHT_EPOCH = 1796688000L;
 
 const uint8_t FULL_MASK = BALLAST_1 | BALLAST_2 | BALLAST_3;
 
+// Test 8: ten bursts spaced far enough apart that a running clock moves the
+// seconds byte, so a static or all-0xFF image is visible in the rows themselves.
+const uint8_t RTC_BURST_SAMPLES = 10;
+const unsigned long RTC_BURST_GAP_MS = 100;
+
+// The fixed instant test 8 writes: 2026-12-09 12:00:00, day 4 = Wednesday.
+const int RTC_SET_YEAR = 2026;          // the driver derives the two BCD year digits
+const uint8_t RTC_SET_MONTH = 12;
+const uint8_t RTC_SET_DAY = 9;
+const uint8_t RTC_SET_DAYOFWEEK = 4;
+const uint8_t RTC_SET_HOURS = 12;
+const uint8_t RTC_SET_MINUTES = 0;
+const uint8_t RTC_SET_SECONDS = 0;
+
+// Same marker TimeController.h keeps at RTC_MARKER_ADDR/RTC_MARKER_MAGIC. Repeated
+// here because Bench.cpp must not pull in the controller header just for two bytes.
+const uint8_t RTC_MARKER_ADDR = 0xC0;
+const uint8_t RTC_MARKER_MAGIC = 0x5A;
+const uint8_t RTC_MARKER_CHECK = 0xA5;   // the complement TimeController writes
+
 // Tests 6 and 7 drive the real controller on the same pins, so they need real
 // instances. All of them sit at file scope: the 2 KB stack must not hold them.
 LightingController closedLoopLighting;
 Settings closedLoopSettings;
 LightingController replayLighting;
 Settings replaySettings;
+
+// The DS1302 is measured directly, on its own pins, without a TimeController.
+virtuabotixRTC benchRtc(RTC_CLK_PIN, RTC_DAT_PIN, RTC_RST_PIN);
 
 // First key pressed while benchSetup() idles, handed to the first benchLoop().
 int pendingChar = -1;
@@ -151,6 +176,7 @@ void printHelp() {
     Serial.println(F("5 = LOOPRATE  loop frequency"));
     Serial.println(F("6 = CLOSED    closed-loop step through the real controller"));
     Serial.println(F("7 = REPLAY    real schedule replay around the 1->3 and 3->5 joins"));
+    Serial.println(F("8 = RTC       DS1302 bursts, write protect, write and RAM marker"));
     Serial.println(F("a = run tests 1-5 in order"));
     Serial.println(F("x = abort, everything off"));
     Serial.println(F("? = help"));
@@ -323,32 +349,47 @@ bool runWarmup() {
     setDuty(50.0f);
     unsigned long start = millis();
 
-    // Percent history is quantized to 1%, enough to locate the 50% and 90%
-    // crossings of the final value without keeping floats for the whole window.
-    static uint8_t history[WARMUP_SAMPLES];
+    // Online statistics instead of a stored percent history: a 600-sample window
+    // costs 600 bytes of the 2 KB SRAM and left the replay chain no stack. Every
+    // per-sample row below is unchanged, so a crossing analysis of the final
+    // value can still be run offline on the raw CSV.
+    uint16_t count = 0;
+    uint8_t pctMin = 255, pctMax = 0;
+    unsigned long pctSum = 0;     // rounded percent, at most 600 * 100
+    unsigned long pctSumSq = 0;   // its square, at most 600 * 100 * 100
+
     char line[40];
     for (uint16_t i = 0; i < WARMUP_SAMPLES; i++) {
         if (!waitUntil(start, (unsigned long)i * WARMUP_INTERVAL_MS)) return false;
         int adc = readAdc();
         float pct = adcToPercent(adc);
-        history[i] = (uint8_t)(pct + 0.5f);
+        uint8_t rounded = (uint8_t)(pct + 0.5f);
+        count++;
+        if (rounded < pctMin) pctMin = rounded;
+        if (rounded > pctMax) pctMax = rounded;
+        pctSum += rounded;
+        pctSumSq += (unsigned long)rounded * (unsigned long)rounded;
         char pctText[8];
         formatFixed(pctText, sizeof(pctText), pct, 2);
         snprintf(line, sizeof(line), "WARMUP,%lu,%d,%s", millis() - start, adc, pctText);
         Serial.println(line);
     }
 
-    long msToPct50 = -1, msToPct90 = -1;
-    int finalPct = history[WARMUP_SAMPLES - 1];
-    if (finalPct > 0) {
-        for (uint16_t i = 0; i < WARMUP_SAMPLES; i++) {
-            long ms = (long)i * WARMUP_INTERVAL_MS;
-            if (msToPct50 < 0 && (int)history[i] * 2 >= finalPct) msToPct50 = ms;
-            if (msToPct90 < 0 && (int)history[i] * 10 >= finalPct * 9) msToPct90 = ms;
-        }
+    // Mean and population standard deviation from the two running sums. The
+    // variance numerator stays integral, so a narrow percent band keeps all of
+    // its digits instead of losing them to floating-point cancellation.
+    float mean = 0.0f, stddev = 0.0f;
+    if (count > 0) {
+        mean = (float)pctSum / (float)count;
+        unsigned long numerator = pctSumSq * (unsigned long)count - pctSum * pctSum;
+        stddev = sqrtf((float)numerator / ((float)count * (float)count));
     }
 
-    snprintf(line, sizeof(line), "WARMUPSUM,%ld,%ld", msToPct50, msToPct90);
+    char meanText[8], stdText[8];
+    formatFixed(meanText, sizeof(meanText), mean, 2);
+    formatFixed(stdText, sizeof(stdText), stddev, 2);
+    snprintf(line, sizeof(line), "WARMUPSUM,%u,%u,%s,%s",
+             (unsigned)pctMin, (unsigned)pctMax, meanText, stdText);
     Serial.println(line);
     Serial.println(F("END,WARMUP"));
     return true;
@@ -500,6 +541,147 @@ bool runReplay() {
     return true;
 }
 
+// Eight hex bytes on one row, the shape every burst row uses.
+void formatBurst(char* out, size_t outLen, const uint8_t* image) {
+    snprintf(out, outLen, "%02X,%02X,%02X,%02X,%02X,%02X,%02X,%02X",
+             image[0], image[1], image[2], image[3],
+             image[4], image[5], image[6], image[7]);
+}
+
+uint8_t toBcd(uint8_t value) { return (uint8_t)(((value / 10) << 4) | (value % 10)); }
+
+// A read-back can never match byte for byte: the seconds counter may tick between
+// the write and the read, and setDS1302Time() re-arms WP afterwards, so the last
+// byte legitimately reads 0x80. Seconds byte and registers 1..6 must match.
+bool burstMatches(const uint8_t* image) {
+    if ((image[0] & 0x80) != 0) return false;          // CH set: the clock is halted
+    if (image[0] > 0x01) return false;                 // more than one tick past zero
+    if (image[1] != toBcd(RTC_SET_MINUTES)) return false;
+    if (image[2] != toBcd(RTC_SET_HOURS)) return false;
+    if (image[3] != toBcd(RTC_SET_DAY)) return false;
+    if (image[4] != toBcd(RTC_SET_MONTH)) return false;
+    if (image[5] != RTC_SET_DAYOFWEEK) return false;
+    if (image[6] != toBcd((uint8_t)(RTC_SET_YEAR - 2000))) return false;
+    return true;
+}
+
+// Test 8 measures the DS1302 on its own, with no TimeController in the way: ten
+// raw bursts, the seconds register alone, the write-protect bit before and after a
+// clear, a fixed time written and read back, and the RAM validity marker. Every
+// delay sits before the first write, so an abort can never leave WP clear and can
+// never reach the point where the marker bytes need restoring.
+bool runRtc() {
+    // This test energizes nothing, and the previous test's pins must not stay hot
+    // while the RTC is probed.
+    endOfMeasurement();
+
+    Serial.println(F("#TEST RTC"));
+    Serial.println(F("#FIELDS burst,b0,b1,b2,b3,b4,b5,b6,b7"));
+    benchRtc.begin();
+
+    uint8_t image[8];
+    // Longest row is a burst: 11 bytes of prefix plus 23 of hex.
+    char bytes[24], line[40];
+
+    // The marker shares battery-backed RAM with the running clock, so the value
+    // written below survives the run and would make the next production boot trust
+    // the time set here. Read the pre-test pair before anything in this test can
+    // touch it, and put it back at the end.
+    uint8_t origMagic = 0, origCheck = 0;
+    bool ramSaved = benchRtc.DS1302_ramRead(RTC_MARKER_ADDR, origMagic);
+    if (!benchRtc.DS1302_ramRead(RTC_MARKER_ADDR + 1, origCheck)) ramSaved = false;
+    snprintf(line, sizeof(line), "RTCRAM,before,%s,C0,%02X,C1,%02X",
+             ramSaved ? "OK" : "FAIL", origMagic, origCheck);
+    Serial.println(line);
+
+    for (uint8_t i = 0; i < RTC_BURST_SAMPLES; i++) {
+        benchRtc.DS1302_clock_burst_read(image);
+        formatBurst(bytes, sizeof(bytes), image);
+        snprintf(line, sizeof(line), "RTCBURST,%u,%s", (unsigned)i, bytes);
+        Serial.println(line);
+        if (!benchDelay(RTC_BURST_GAP_MS)) return false;
+    }
+
+    // 0x81 alone is what TimeController::checkTicking() compares, so a static image
+    // and a frozen seconds register are told apart here.
+    uint8_t secProbe = benchRtc.DS1302_read(0x81);
+    snprintf(line, sizeof(line), "RTCPROBE,81,%02X", secProbe);
+    Serial.println(line);
+
+    uint8_t wpBefore = benchRtc.DS1302_read(0x8E);
+    snprintf(line, sizeof(line), "RTCWP,before,8E,%02X", wpBefore);
+    Serial.println(line);
+
+    // A lost clear is the point of this row: report the register, not the return value.
+    bool wpClearOk = benchRtc.DS1302_writeProtect(false);
+    uint8_t wpCleared = benchRtc.DS1302_read(0x8E);
+    snprintf(line, sizeof(line), "RTCWP,clear,%s,8E,%02X", wpClearOk ? "OK" : "FAIL", wpCleared);
+    Serial.println(line);
+
+    bool setOk = benchRtc.setDS1302Time(RTC_SET_SECONDS, RTC_SET_MINUTES, RTC_SET_HOURS,
+                                        RTC_SET_DAYOFWEEK, RTC_SET_DAY, RTC_SET_MONTH,
+                                        RTC_SET_YEAR);
+    snprintf(line, sizeof(line), "RTCSET,%s", setOk ? "OK" : "FAIL");
+    Serial.println(line);
+
+    benchRtc.DS1302_clock_burst_read(image);
+    formatBurst(bytes, sizeof(bytes), image);
+    snprintf(line, sizeof(line), "RTCRB,%s", bytes);
+    Serial.println(line);
+
+    bool timeMatches = burstMatches(image);
+    snprintf(line, sizeof(line), "RTCMATCH,%s", timeMatches ? "OK" : "FAIL");
+    Serial.println(line);
+
+    bool markWriteOk = benchRtc.DS1302_ramWrite(RTC_MARKER_ADDR, RTC_MARKER_MAGIC);
+    if (!benchRtc.DS1302_ramWrite(RTC_MARKER_ADDR + 1, RTC_MARKER_CHECK)) markWriteOk = false;
+
+    // Read back through the plain reader as well: ramWrite() verifying itself would
+    // hide a bus that agrees with every transfer it just made.
+    uint8_t marker0 = 0, marker1 = 0;
+    bool markReadOk = benchRtc.DS1302_ramRead(RTC_MARKER_ADDR, marker0);
+    if (!benchRtc.DS1302_ramRead(RTC_MARKER_ADDR + 1, marker1)) markReadOk = false;
+    snprintf(line, sizeof(line), "RTCMARK,%s,C0,%02X,C1,%02X",
+             markWriteOk ? "OK" : "FAIL", marker0, marker1);
+    Serial.println(line);
+
+    // Undo the marker so the bench does not hand production a forged validity
+    // marker over a clock it just moved. A pair that could not be read leaves the
+    // test value in place and says so. OK_VALID means the original pair was itself
+    // a valid marker, so the next production boot will trust the time set above.
+    bool restoreOk = false;
+    if (ramSaved) {
+        restoreOk = benchRtc.DS1302_ramWrite(RTC_MARKER_ADDR, origMagic);
+        if (!benchRtc.DS1302_ramWrite(RTC_MARKER_ADDR + 1, origCheck)) restoreOk = false;
+    }
+    uint8_t finalMagic = 0, finalCheck = 0;
+    bool finalReadOk = benchRtc.DS1302_ramRead(RTC_MARKER_ADDR, finalMagic);
+    if (!benchRtc.DS1302_ramRead(RTC_MARKER_ADDR + 1, finalCheck)) finalReadOk = false;
+    bool finalMarkerValid = (finalMagic == RTC_MARKER_MAGIC) && (finalCheck == RTC_MARKER_CHECK);
+    const char* restoreState = !ramSaved ? "UNREADABLE"
+                             : (!restoreOk || !finalReadOk) ? "FAIL"
+                             : finalMarkerValid ? "OK_VALID" : "OK";
+    snprintf(line, sizeof(line), "RTCRESTORE,%s,C0,%02X,C1,%02X",
+             restoreState, finalMagic, finalCheck);
+    Serial.println(line);
+
+    // Leave the clock write-protected whatever happened above, and prove it stuck.
+    bool wpRestoreOk = benchRtc.DS1302_writeProtect(true);
+    uint8_t wpAfter = benchRtc.DS1302_read(0x8E);
+    snprintf(line, sizeof(line), "RTCWP,after,8E,%02X", wpAfter);
+    Serial.println(line);
+
+    bool wpOk = wpClearOk && ((wpCleared & 0x80) == 0) && wpRestoreOk && ((wpAfter & 0x80) != 0);
+    bool writeOk = setOk && timeMatches && markWriteOk && markReadOk
+                && marker0 == RTC_MARKER_MAGIC && marker1 == RTC_MARKER_CHECK;
+    snprintf(line, sizeof(line), "RTCVERDICT,%s,%s",
+             wpOk ? "WP_OK" : "WP_STUCK", writeOk ? "WRITE_OK" : "WRITE_FAIL");
+    Serial.println(line);
+
+    Serial.println(F("END,RTC"));
+    return true;
+}
+
 bool runAll() {
     if (!runSweep()) return false;
     endOfMeasurement();
@@ -567,6 +749,7 @@ void benchLoop() {
         case '5': ok = runLoopRate(); break;
         case '6': ok = runClosedLoop(); break;
         case '7': ok = runReplay(); break;
+        case '8': ok = runRtc(); break;
         case 'a': ok = runAll(); break;
         case 'x': abortNow(); return;
         case '?': printHelp(); return;

@@ -293,31 +293,34 @@ virtuabotixRTC::virtuabotixRTC(uint8_t inSCLK, uint8_t inIO, uint8_t inC_E)   { 
   SCLK = inSCLK;                                                                                         //|    |
   IO = inIO;                                                                                             //|    |
   C_E = inC_E;                                                                                           //|    |
-}                      //|    |
-//=======================================================================================================//|    |
-//                                                                                                       //|    |
-//                                        virtuabotixRTC begin Function                                  //|    |
-//                                                                                                       //|    |
-//+++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++//|    |
-void virtuabotixRTC::begin()  {                                                                          //|    |
-  digitalWrite( C_E, LOW );                                                                              //|    |
-  pinMode( C_E, OUTPUT );                                                                                //|    |
-  digitalWrite( SCLK, LOW );                                                                             //|    |
-  pinMode( SCLK, OUTPUT );                                                                               //|    |
-  pinMode( IO, OUTPUT );                                                                                 //|    |
-  digitalWrite( IO, LOW );                                                                               //|    |
-  delay( 10 );                                                                                           //|    |
-                                                                                                         //|    |
-  uint8_t probe = DS1302_read(0x81);                       // Probe read first (safe, no writes)         //|    |
-  (void)probe;                                                                                           //|    |
-                                                                                                         //|    |
-  uint8_t sec_reg = DS1302_read(0x81);                     // Read seconds register                      //|    |
-  if (sec_reg & 0x80) {                                    // CH bit set = clock halted                  //|    |
-    DS1302_write (DS1302_ENABLE, 0);                       // Disable WP only when needed                //|    |
-    DS1302_write (DS1302_TRICKLE, 0x00);                   // Disable Trickle Charger                    //|    |
-    DS1302_write(0x80, sec_reg & 0x7F);                    // Clear CH bit to restart oscillator         //|    |
-    DS1302_write (DS1302_ENABLE, 0x80);                    // Re-enable WP immediately                   //|    |
-  }                                                                                                      //|    |
+}                                                                                                        //|    |
+void virtuabotixRTC::begin()  {
+  digitalWrite( C_E, LOW );
+  pinMode( C_E, OUTPUT );
+  digitalWrite( SCLK, LOW );
+  pinMode( SCLK, OUTPUT );
+  pinMode( IO, OUTPUT );
+  digitalWrite( IO, LOW );
+  delay( 10 );
+
+  uint8_t sec_reg = DS1302_read( 0x81 );
+  if( ( ( sec_reg >> 4 ) & 0x07 ) > 5 || ( sec_reg & 0x0F ) > 9 )  {
+    clockStartFault = true;                      // unreadable seconds, nothing safe to write
+    return;
+  }
+  if( ( sec_reg & 0x80 ) == 0 )  return;         // clock already running
+
+  clockStartFault = true;                        // halted means the stored time is not trusted
+
+  for( uint8_t attempt = 0; attempt < 2; attempt++ )  {
+    if( !DS1302_writeProtect( false ) )  continue;
+
+    DS1302_write( DS1302_TRICKLE, 0x00 );        // trickle charger off
+    DS1302_write( 0x80, 0x00 );                  // valid seconds value, CH cleared
+    if( !DS1302_writeProtect( true ) )  continue;
+
+    if( ( DS1302_read( 0x81 ) & 0x80 ) == 0 )  return;
+  }
 }                      //|    |
 //=======================================================================================================//|    |
 //                                                                                                       //|    |
@@ -650,7 +653,7 @@ void virtuabotixRTC::_DS1302_togglewrite( uint8_t data, uint8_t release)  {     
 //  A function to set the initial time within the DS1302 Real Time Clock.                                //|    |
 //                                                                                                       //|    |
 //+++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++//|    |
-void virtuabotixRTC::setDS1302Time(uint8_t seconds, uint8_t minutes, uint8_t hours, uint8_t dayofweek,   //|    |
+bool virtuabotixRTC::setDS1302Time(uint8_t seconds, uint8_t minutes, uint8_t hours, uint8_t dayofweek,   //|    |
                                    uint8_t dayofmonth, uint8_t month, int year)  {                       //|    |
                                                                                                          //|    |
 //+++++++++++++++++++++++++++++++++++++++ Variable Declarations +++++++++++++++++++++++++++++++++++++++++//|    |
@@ -684,10 +687,11 @@ void virtuabotixRTC::setDS1302Time(uint8_t seconds, uint8_t minutes, uint8_t hou
   rtc.WP              = 0;                                                                               //|    |
                                                                                                          //|    |
 //+++++++++++++++++++++++++++++++ Write all clock data at once (burst mode) +++++++++++++++++++++++++++++//|    |
-  DS1302_write (DS1302_ENABLE, 0);                         // Disable WP before burst write              //|    |
-  DS1302_clock_burst_write( (uint8_t *) &rtc);                                                           //|    |
-  DS1302_write (DS1302_ENABLE, 0x80);                      // Re-enable WP after burst write             //|    |
-}               //|    |
+  if( !DS1302_writeProtect( false ) )  return false;   // clear WP and verify it is clear
+  DS1302_clock_burst_write( (uint8_t *) &rtc);
+  if( !DS1302_writeProtect( true ) )  return false;    // re-enable WP and verify it stuck
+  return true;
+}                                                                                                        //|    |
                                                                                                          //|    |
 //=======================================================================================================//|    |
 //                                                                                                       //|    |
@@ -732,3 +736,31 @@ void virtuabotixRTC::updateTime() {                                             
 //                                  virtuabotixRTC Class Functions End                                        //|
 //                                                                                                            //|
 //============================================================================================================//|
+
+//=======================================================================================================//|
+//  Write protect handling and single-byte RAM access.  Every write path verifies WP and its own         //|
+//  read-back, because a marginal DS1302 read cannot be trusted to confirm the transfer just sent.       //|
+//=======================================================================================================//|
+bool virtuabotixRTC::DS1302_writeProtect(bool enable)  {
+  const uint8_t want = enable ? 0x80 : 0x00;
+  for (uint8_t attempt = 0; attempt < 2; attempt++)  {
+    DS1302_write(DS1302_ENABLE, want);
+    uint8_t got = DS1302_read(DS1302_ENABLE);
+    if (((got & 0x80) != 0) == enable) return true;
+  }
+  return false;
+}
+
+bool virtuabotixRTC::DS1302_ramRead(uint8_t address, uint8_t& value)  {
+  if (address < DS1302_RAMSTART || address > DS1302_RAMEND) return false;
+  value = DS1302_read(address);
+  return true;
+}
+
+bool virtuabotixRTC::DS1302_ramWrite(uint8_t address, uint8_t value)  {
+  if (address < DS1302_RAMSTART || address > DS1302_RAMEND) return false;
+  if (!DS1302_writeProtect(false)) return false;
+  DS1302_write(address, value);
+  if (!DS1302_writeProtect(true)) return false;
+  return DS1302_read(address) == value;
+}

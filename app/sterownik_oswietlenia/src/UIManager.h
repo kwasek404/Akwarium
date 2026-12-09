@@ -17,8 +17,9 @@ public:
 
             ButtonAction action = inputProcessor.getAction();
             uint8_t errors = lighting.getErrorFlags();
+            if (!time.bootQuorumReached || time.rtcWriteError) errors |= UI_ERROR_RTC;
             if (errors == 0) acknowledgedErrors = 0;
-            if (errors & (uint8_t)~acknowledgedErrors) {
+            if ((errors & (uint8_t)~acknowledgedErrors) && editMode == EditMode::NONE) {
                 display.setBacklight(((millis() / 400) & 1) != 0);
                 if (millis() - lastErrorDraw >= 250) {
                     drawErrorScreen(errors);
@@ -112,6 +113,7 @@ public:
 
         bool blinkState = false;
         uint8_t acknowledgedErrors = 0;
+        static const uint8_t UI_ERROR_RTC = 1 << 2;
         unsigned long lastErrorDraw = 0;
 
         // Override edit staging - applied only on BTN_SET confirmation
@@ -308,7 +310,15 @@ public:
 
                     case 2: adjustment = dir * 1L; break;
 
-                    case 3: adjustment = dir * 365 * 24 * 3600L; break;
+                    case 3: {
+                        // Each repeat adds 365 days, so the offset only moves while the
+                        // resulting year stays inside the TimeLib 2000..2099 range.
+                        time_t tentative = time.getEditTime() + (time_t)dir * 365 * 24 * 3600L;
+                        if (year(tentative) >= 2000 && year(tentative) <= 2099) {
+                            adjustment = dir * 365 * 24 * 3600L;
+                        }
+                        break;
+                    }
 
                     case 4: adjustment = dir * 30 * 24 * 3600L; break;
 
@@ -540,9 +550,12 @@ public:
         const char* reason = "TRANS TIMEOUT";
         if (errors & LightingController::ERROR_FAULT) {
             reason = (errors & LightingController::ERROR_TRANSITION_TIMEOUT) ? "FAULT+TIMEOUT" : "FAULT - RESET";
+        } else if (errors & UI_ERROR_RTC) {
+            reason = "RTC UNVERIFIED";
         }
-        display.print(0, 1, reason);
-        display.print(13, 1, "   ");
+        char buffer[17];
+        snprintf(buffer, sizeof(buffer), "%-16s", reason);
+        display.print(0, 1, buffer);
     }
 
     void drawCurrentScreen(bool shouldClear) {

@@ -35,18 +35,25 @@ void setup() {
     pinMode(RTC_RST_PIN, OUTPUT);
     digitalWrite(RTC_RST_PIN, LOW);
 
+    // Armed before the LCD init: lcd.init() blocks about 1.05 s and the bus
+    // recovery could hang on a stuck slave, so the watchdog has to be live there.
+    wdt_enable(WDTO_2S);
     displayController.begin();
+    wdt_reset();
 
     delay(500);
+    wdt_reset();
 
     timeController.begin();
     settings.load();
+    wdt_reset();
 
     delay(500);
+    wdt_reset();
+
     lightingController.begin();
     displayController.clear();
-
-    wdt_enable(WDTO_2S);
+    wdt_reset();
 }
 
 void loop() {
@@ -58,6 +65,15 @@ void loop() {
     // Update all controllers
     lightingController.update(local_now, settings);
 
+    // A ballast switch only disturbs the LCD controller state, so the cheap
+    // reinit keeps the gap short enough that a SET press is never swallowed.
+    if (lightingController.ballastSwitched) {
+        lightingController.ballastSwitched = false;
+        delay(100);
+        displayController.reinitLight();
+    }
+
+    // The transformer's inductive kickback needs the full mode-set replay.
     if (lightingController.relaySwitched) {
         lightingController.relaySwitched = false;
         delay(100);
