@@ -1,3 +1,5 @@
+#ifndef BENCH_MODE
+
 #include <Arduino.h>
 #include <avr/wdt.h>
 #include <Timezone.h>
@@ -65,3 +67,20 @@ void loop() {
     displayController.update();
     uiManager.update();
 }
+
+#else // BENCH_MODE
+
+// Bench/diagnostics build ([env:bench]). Replaces the whole production program
+// with the measurement harness in Bench.cpp, which owns the pins directly.
+#include <Arduino.h>
+#include "Bench.h"
+
+void setup() {
+    benchSetup();
+}
+
+void loop() {
+    benchLoop();
+}
+
+#endif // BENCH_MODE

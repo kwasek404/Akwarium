@@ -1,8 +1,6 @@
 #include "LightingController.h"
 #include <Arduino.h>
 
-const unsigned long TRANSITION_STABILIZE_TIMEOUT = 60000UL; // 60s fallback - system always floats on PWM, window logic is primary
-
 LightingController::LightingController() {
     currentBallastMask = 0;
 }
@@ -22,11 +20,13 @@ void LightingController::begin() {
 }
 
 void LightingController::update(time_t now, const Settings& settings) {
+    detectFaults();
+
     if (overrideEnabled) {
-        isFault = false;
-        faultCheckTimer = 0;
         softStartActive = false;
         transitionState = TransitionState::IDLE;
+        transitionTimedOut = false;
+        transitionFromCold = false;
         mainState = MainState::EVENING_BLOCK; // prevent regulateOutputVoltage from zeroing target
         currentPhaseName = "Override";
         scheduleTargetBallastMask = (overridePowerPercent > 0) ? (BALLAST_1 | BALLAST_2 | BALLAST_3) : 0;
@@ -34,13 +34,19 @@ void LightingController::update(time_t now, const Settings& settings) {
         // The override drives all five tubes at the same per-tube level.
         scheduleTargetSystemPower = scheduleTargetPower;
         targetPowerPercent = scheduleTargetPower;
+        if (isFault) {
+            scheduleTargetBallastMask = 0;
+            scheduleTargetPower = 0;
+            scheduleTargetSystemPower = 0;
+            targetPowerPercent = 0;
+            currentPhaseName = "Fault";
+        }
+        // The override is an instant manual power source; the pre-position guards a scheduled transition with a lit mask.
         manageTransformer();
         if (transformerOn) setBallasts(scheduleTargetBallastMask);
         regulateOutputVoltage();
         return;
     }
-
-    detectFaults();
 
     if (isFault) {
         scheduleTargetPower = 0;
@@ -97,8 +103,14 @@ bool LightingController::isTransformerOn() const { return transformerOn; }
 bool LightingController::isSystemInFault() const { return isFault; }
 
 float LightingController::getCurrentPowerPercent() const { return currentPowerPercent; }
+float LightingController::getTargetPowerPercent() const { return targetPowerPercent; }
 const char* LightingController::getCurrentPhaseName() const { return currentPhaseName; }
 uint8_t LightingController::getActiveBallastMask() const { return currentBallastMask; }
+float LightingController::getOutputDutyPercent() const { return outputDuty; }
+bool LightingController::isTransitionTimedOut() const { return transitionTimedOut; }
+uint8_t LightingController::getErrorFlags() const {
+    return (isFault ? ERROR_FAULT : 0) | (transitionTimedOut ? ERROR_TRANSITION_TIMEOUT : 0);
+}
 float LightingController::ballastOverhead(uint8_t mask) const {
     float overhead = 0.0f;
     if (mask & BALLAST_1) overhead += BALLAST_PAIR_OVERHEAD_WATTS;
@@ -139,7 +151,13 @@ long LightingController::getSecondsToNextPhase() const {
 }
 
 void LightingController::detectFaults() {
-    if (scheduleTargetPower > 5.0f && getFeedbackVoltagePercent() < 1.0f) {
+    // A deliberate low output during a transition must never latch FAULT.
+    if (transitionState != TransitionState::IDLE || targetPowerPercent <= 5.0f || outputDuty <= 14.0f) {
+        if (!isFault) faultCheckTimer = 0;
+        return;
+    }
+
+    if (getFeedbackVoltagePercent() < 1.0f) {
         if (faultCheckTimer == 0) {
             faultCheckTimer = millis();
         }
@@ -377,16 +395,32 @@ void LightingController::manageTransitions() {
     unsigned long elapsed = millis() - transitionStartTime;
 
     switch(transitionState) {
-        case TransitionState::START_TRANSITION:
-            targetPowerPercent = currentMaskTargetPower();
+        case TransitionState::START_TRANSITION: {
+            // On addition the new mask's per-tube level is lower than the current one,
+            // so the control voltage is driven down and the running tubes dim before
+            // the new ones strike at the cold floor. A shed holds the current level.
+            bool adding = countTubesInMask(scheduleTargetBallastMask) > countTubesInMask(currentBallastMask);
+            transitionPreSwitchTarget = adding ? scheduleTargetPower : currentMaskTargetPower();
+            targetPowerPercent = transitionPreSwitchTarget;
+            settleTargetPct = transitionPreSwitchTarget;
+            transitionTimedOut = false;
             transitionStartTime = millis();
             resetSettleGate();
-            transitionState = TransitionState::WAIT_FOR_SETTLE;
+            transitionFromCold = (currentBallastMask == 0);
+            if (currentBallastMask == 0) {
+                // Nothing is lit yet, so there is no level to move away from before the
+                // strike. Connect the ballast first and let the ramp ignite it at the target.
+                transitionState = TransitionState::SWITCH_BALLAST;
+            } else {
+                transitionState = TransitionState::WAIT_FOR_SETTLE;
+            }
             break;
+        }
 
         case TransitionState::WAIT_FOR_SETTLE:
-            // Track schedule changes: target may shift during slow ramp (schedule is a live ramp)
-            targetPowerPercent = currentMaskTargetPower();
+            // Frozen pre-switch target, never recomputed from the live schedule ramp
+            targetPowerPercent = transitionPreSwitchTarget;
+            settleTargetPct = transitionPreSwitchTarget;
 
             // Block while 1-10V circuit is warming up: feedback unreliable, output not yet driven
             if (transformerOn && (millis() - transformerOnTime < TRANSFORMER_WARMUP_MS)) {
@@ -397,9 +431,11 @@ void LightingController::manageTransitions() {
 
             if (settleGateConverged()) {
                 resetSettleGate();
+                transitionTimedOut = false;
                 transitionState = TransitionState::SWITCH_BALLAST;
-            } else if (elapsed > TRANSITION_STABILIZE_TIMEOUT) {
+            } else if (elapsed > TRANSITION_SETTLE_TIMEOUT_MS) {
                 resetSettleGate();
+                transitionTimedOut = true;
                 transitionState = TransitionState::SWITCH_BALLAST;
             }
             break;
@@ -426,22 +462,41 @@ void LightingController::manageTransitions() {
             break;
         }
 
-        case TransitionState::RAMP_UP:
-            targetPowerPercent = (currentBallastMask == scheduleTargetBallastMask) ? scheduleTargetPower : currentMaskTargetPower();
-            transitionState = TransitionState::WAIT_FOR_BRIGHT;
+        case TransitionState::RAMP_UP: {
+            // Intermediate mask on a multi-ballast add holds the frozen final level,
+            // never the intermediate mask's own per-tube level.
+            if (currentBallastMask == scheduleTargetBallastMask) {
+                targetPowerPercent = scheduleTargetPower;
+            } else if (countTubesInMask(scheduleTargetBallastMask) > countTubesInMask(currentBallastMask)) {
+                targetPowerPercent = transitionPreSwitchTarget;
+            } else {
+                targetPowerPercent = currentMaskTargetPower();
+            }
+            transitionPreSwitchTarget = targetPowerPercent;
+            settleTargetPct = targetPowerPercent;
+            if (transitionFromCold) {
+                transitionFromCold = false; // a first strike has no post-switch transient to gate on
+                transitionState = TransitionState::FINISH_TRANSITION;
+            } else {
+                transitionState = TransitionState::WAIT_FOR_BRIGHT;
+            }
             transitionStartTime = millis();
             resetSettleGate();
             break;
+        }
 
         case TransitionState::WAIT_FOR_BRIGHT:
-            // Track schedule changes during stabilization wait
-            targetPowerPercent = (currentBallastMask == scheduleTargetBallastMask) ? scheduleTargetPower : currentMaskTargetPower();
+            // Frozen at the RAMP_UP level, no live schedule tracking
+            targetPowerPercent = transitionPreSwitchTarget;
+            settleTargetPct = transitionPreSwitchTarget;
 
             if (settleGateConverged()) {
                 resetSettleGate();
+                transitionTimedOut = false;
                 transitionState = TransitionState::FINISH_TRANSITION;
-            } else if (elapsed > TRANSITION_STABILIZE_TIMEOUT) {
+            } else if (elapsed > TRANSITION_SETTLE_TIMEOUT_MS) {
                 resetSettleGate();
+                transitionTimedOut = true;
                 transitionState = TransitionState::FINISH_TRANSITION;
             }
             break;
@@ -452,6 +507,7 @@ void LightingController::manageTransitions() {
                     transitionState = TransitionState::START_TRANSITION;
                 }
             } else {
+                transitionTimedOut = false; // the visible timeout ends with the transition
                 transitionState = TransitionState::IDLE;
             }
             break;
@@ -461,31 +517,25 @@ void LightingController::manageTransitions() {
 }
 
 void LightingController::resetSettleGate() {
-    settleWindowStart = millis();
-    settleWindowPeak = 0.0f;
-    settlePreviousPeak = 100.0f;  // first window has no predecessor: always counts as shrinking
-    settleConvergeCount = 0;
+    settleInBand = false;
+    settleInBandSince = 0;
 }
 
-// The 1-10V loop never reaches zero error by design: the feedback line sits behind a
-// capacitor discharge gate, so the reading ripples, the capacitor never settles to a
-// quiet state and the regulator keeps correcting forever. Convergence is therefore
-// judged on error-envelope shrinkage between windows, never on absolute error.
+// The feedback has no periodic ripple (0.42 adc sample noise) and the plant is
+// first order with tau about 5 s, so convergence is a plain band held for a dwell.
 bool LightingController::settleGateConverged() {
-    float error = fabs(currentPowerPercent - targetPowerPercent);
-    if (error > settleWindowPeak) settleWindowPeak = error;
-    if (millis() - settleWindowStart < TRANSITION_SETTLE_WINDOW_MS) return false;
-
-    bool shrunk = (settleWindowPeak <= settlePreviousPeak + TRANSITION_SETTLE_SHRINK_TOLERANCE);
-    if (!shrunk || settleWindowPeak > TRANSITION_SETTLE_PEAK_CEILING) {
-        settleConvergeCount = 0;
-    } else {
-        settleConvergeCount++;
+    float error = fabs(currentPowerPercent - settleTargetPct);
+    if (error > SETTLE_BAND_PCT) {
+        settleInBand = false;
+        return false;
     }
-    settlePreviousPeak = settleWindowPeak;
-    settleWindowStart = millis();
-    settleWindowPeak = 0.0f;
-    return settleConvergeCount >= TRANSITION_SETTLE_CONSECUTIVE_WINDOWS;
+
+    unsigned long nowMs = millis();
+    if (!settleInBand) {
+        settleInBand = true;
+        settleInBandSince = nowMs;
+    }
+    return (nowMs - settleInBandSince >= SETTLE_DWELL_MS);
 }
 
 void LightingController::setBallasts(uint8_t mask) {
@@ -537,20 +587,42 @@ void LightingController::manageTransformer() {
 
 void LightingController::regulateOutputVoltage() {
     currentPowerPercent = getFeedbackVoltagePercent();
+    unsigned long nowMs = millis();
+    float dt = (nowMs - lastRegulateMs) / 1000.0f;
+    if (dt > 0.5f) dt = 0.5f;
+    lastRegulateMs = nowMs;
 
-    if (mainState == MainState::OFF || mainState == MainState::FAULT || !transformerOn) {
-        targetPowerPercent = 0;
+    // 200 ms window: short against the plant tau, long enough to ride out ADC noise.
+    if (nowMs - lastRateMs >= 200) {
+        feedbackRatePctPerSec = (currentPowerPercent - lastRatePct) / ((nowMs - lastRateMs) / 1000.0f);
+        lastRatePct = currentPowerPercent;
+        lastRateMs = nowMs;
     }
 
-    if (transformerOn && (millis() - transformerOnTime < TRANSFORMER_WARMUP_MS)) {
-        targetPowerPercent = 0;
+    bool forcedOff = (mainState == MainState::OFF) || (mainState == MainState::FAULT) || !transformerOn;
+    bool warmingUp = transformerOn && (nowMs - transformerOnTime < TRANSFORMER_WARMUP_MS);
+    if (forcedOff || warmingUp) {
+        targetPowerPercent = 0.0f;
+        trimPct = 0.0f;
+        outputDuty = 0.0f;
+        analogWrite(VOLTAGE_OUTPUT_PIN, ANALOG_WRITE_RESOLUTION);
+        // Restart the rate window at the resume point, never across the idle gap.
+        lastRatePct = currentPowerPercent;
+        lastRateMs = nowMs;
+        feedbackRatePctPerSec = 0.0f;
         return;
     }
 
     float error = targetPowerPercent - currentPowerPercent;
-    float step = constrain(error * VOLTAGE_KP, -MAX_VOLTAGE_STEP, MAX_VOLTAGE_STEP);
-    outputPercent += step;
-    outputPercent = constrain(outputPercent, 0.0f, 100.0f);
-    int pwm = (int)(outputPercent * ANALOG_WRITE_RESOLUTION / 100.0f);
+    // Integrating while the plant is still moving pushes the tail of the transient past the target.
+    if (fabs(error) > TRIM_DEADBAND_PCT && fabs(error) <= TRIM_ACTIVE_BAND_PCT
+        && fabs(feedbackRatePctPerSec) <= TRIM_RATE_LIMIT_PCT_PER_SEC) {
+        trimPct += error * TRIM_KI_PER_SEC * dt;
+        trimPct = constrain(trimPct, -TRIM_LIMIT_PCT, TRIM_LIMIT_PCT);
+    }
+
+    float commanded = constrain(targetPowerPercent + trimPct, 0.0f, 100.0f);
+    outputDuty = constrain(DUTY_AT_ZERO_PCT + commanded * DUTY_PER_PCT, 0.0f, 100.0f);
+    int pwm = (int)(outputDuty * ANALOG_WRITE_RESOLUTION / 100.0f);
     analogWrite(VOLTAGE_OUTPUT_PIN, ANALOG_WRITE_RESOLUTION - pwm);
 }

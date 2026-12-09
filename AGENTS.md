@@ -2,7 +2,7 @@
 
 ## Project Overview
 
-PlatformIO-based Arduino firmware for an aquarium lighting controller targeting **Arduino Nano (ATmega328)**. Controls 3 fluorescent ballasts (5 tubes total) via 1-10V analog dimming with a closed-loop voltage feedback system. Features a proportional multi-phase lighting schedule with siesta, quadratic ramps, lumen-compensated ballast switching, and dynamic ballast selection with daily B1/B2 rotation for even tube wear and varied aquarium zone illumination.
+PlatformIO-based Arduino firmware for an aquarium lighting controller targeting **Arduino Nano (ATmega328)**. Controls 3 fluorescent ballasts (5 tubes total) via 1-10V analog dimming with a closed-loop voltage feedback system. Features a proportional multi-phase lighting schedule with siesta, quadratic ramps, pre-positioned ballast switching, and dynamic ballast selection with daily B1/B2 rotation for even tube wear and varied aquarium zone illumination.
 
 ## Commands
 
@@ -16,9 +16,13 @@ pio run --target upload
 
 # Serial monitor (9600 baud)
 pio device monitor
+
+# Diagnostics harness, separate env, see Bench Diagnostics
+pio run -e bench
+pio run -e bench --target upload
 ```
 
-There are no tests, linters, or CI pipelines in this project.
+There are no unit tests, linters, or CI pipelines in this project. The `env:bench` harness is the closest thing to a test suite: it must keep building (`pio run -e bench`) whenever the lighting logic changes.
 
 ## Branching
 
@@ -28,7 +32,7 @@ Single-developer repository. Commit directly to the default branch (`master`) un
 
 ```
 app/sterownik_oswietlenia/
-  platformio.ini          # Build config: nanoatmega328, Arduino framework
+  platformio.ini          # Build config: production env nanoatmega328, diagnostics env bench
   src/
     main.ino              # Entry point: setup() and loop()
     Constants.h           # All pin definitions, EEPROM addresses, timing constants
@@ -41,10 +45,41 @@ app/sterownik_oswietlenia/
     InputManager.h        # 4-button input with debounce, short press, and hold-repeat
     LightingController.h  # Header for the lighting state machine
     LightingController.cpp# Core logic: scheduler, ballast transitions, voltage feedback loop
+    Bench.h               # Diagnostics harness interface (bench build only)
+    Bench.cpp             # Bench harness: sweep, steps, ripple, warmup, loop rate, closed loop, replay
     UIManager.h           # Menu system (6 screens), inline edit with blinking cursor
   lib/
     virtuabotixRTC/       # Vendored DS1302 RTC library (not available via PlatformIO registry)
 ```
+
+## Bench Diagnostics
+
+`env:bench` is a permanent hardware diagnostics harness, built from `src/Bench.cpp` under `#ifdef BENCH_MODE`. The production env never references it: `Bench.cpp` compiles to an empty translation unit and the production `firmware.hex` must stay byte-identical after any bench change. Verify that with a clean build plus `sha256sum` before and after.
+
+The bench does not start the LCD, RTC or UI. It boots with every relay off and PWM at logical 0, prints a menu and waits for a key. Nothing is energized until a key arrives, and `x` aborts back to that safe state.
+
+```bash
+cd app/sterownik_oswietlenia
+pio run -e bench                      # build check, run whenever LightingController changes
+pio run -e bench --target upload      # flash over /dev/ttyUSB0, monitor at 115200
+```
+
+Tests, keyed from the serial menu:
+
+- `1` SWEEP: static duty -> control-voltage transfer, all five tubes 0..100 up and down, then B3 only 0..60 up.
+- `2` STEPS: open-loop step responses (0->50, 50->100, 100->50, 50->10, 10->0), 100 Hz for 20 s.
+- `3` RIPPLE: fixed 50%, 200 Hz for 10 s, plus min/max/mean/std.
+- `4` WARMUP: transformer off 60 s, then on at duty 50, sampled for 30 s.
+- `5` LOOPRATE: loop iterations per second.
+- `6` CLOSED: closed-loop step response through the real `LightingController` override path.
+- `7` REPLAY: real 08:00-20:00 schedule around the 1->3 (08:18:40) and 3->5 (15:29:53) joins, run at 1:1 time.
+- `a` runs 1-5 in order, `?` help, `x` abort.
+
+Output is line-oriented CSV stamped with `#BENCH v1`. Every test opens with `#TEST <name>` and closes with `END,<name>`, and `a` closes with `END,ALL`. Column layouts are declared in `#FIELDS` where a row is not self-describing. The raw-loop tests carry the raw ADC so the measurement can be recalibrated offline instead of trusting the assumed 5.0 V reference, while the closed-loop and replay tests carry the measured percent and the commanded duty.
+
+Measured on hardware 2026-12-08 (run 1): static transfer `pct = 1.320*duty - 14.42`, so `duty = 10.9 + 0.758*pct`. Duty below 11 reads 0 percent and duty above about 87 clips at 100 percent (ADC saturates at 10 V). The plant is first order with tau 3.6..7.6 s, monotone steps, and no periodic ripple (0.42 adc sample noise). The transformer power cycle has tau 6.0 s.
+
+Constraints: the harness is measurement code, not production logic. Do not move plant behavior into it, do not add a controller there, and keep the production hash guarantee intact.
 
 ## Architecture and Control Flow
 
@@ -56,7 +91,7 @@ app/sterownik_oswietlenia/
 
 1. **MainState** (`OFF` / `MORNING_BLOCK` / `SIESTA` / `EVENING_BLOCK` / `FAULT`): Determined each loop by comparing current time against schedule boundaries. The day is split into morning and evening blocks around a **fixed 180-minute siesta**.
 
-2. **TransitionState** (ballast switching sub-FSM): When the schedule demands a different ballast combination, the controller waits for the feedback envelope to converge, switches one relay, then lets the regulation loop follow the new mask's per-tube target. There is no pre-dim. Multiple ballast changes are sequenced with 1-second delays via `FINISH_TRANSITION`.
+2. **TransitionState** (ballast switching sub-FSM): When the schedule demands a different ballast combination, the controller first drives the control voltage to the new mask's per-tube level and waits for a real convergence band, then switches one relay, then lets the regulation loop follow the new mask's per-tube target. Multiple ballast changes are sequenced with 1-second delays via `FINISH_TRANSITION`.
 
 ### Power Model - Critical to Understand
 
@@ -66,7 +101,7 @@ The schedule defines **Total System Power** as a percentage of all 5 tubes at fu
 perTubePower = (scheduleTotalSystemPower * 5.0) / tubesInMask
 ```
 
-The voltage feedback loop uses a proportional controller with a per-iteration step clamp (`VOLTAGE_KP = 0.01`, `MAX_VOLTAGE_STEP = 0.1%`) comparing the 1-10V feedback reading against the target, adjusting PWM output each loop iteration. The PWM output is **inverted** (`ANALOG_WRITE_RESOLUTION - outputVoltage`).
+The voltage loop is **feed-forward plus a slow trim**, not a per-iteration proportional loop. The measured actuator transfer is `pct = 1.320*duty - 14.42` (duty 20..90, R^2 0.9993), so the forward path sets `duty = 10.9 + 0.758*target` directly and a time-based trim (`0.06` per second, bounded to `+-8` percent, deadband `0.8`, active band `8`, and only while the feedback moves slower than `0.5` percent per second) corrects the residual. Because the trim is expressed per second, the loop iteration rate does not affect the gain. The PWM output is **inverted** (`ANALOG_WRITE_RESOLUTION - pwm`).
 
 ### Ballast Mask System
 
@@ -79,7 +114,7 @@ The schedule no longer contains ballast masks - it defines only power curves. `s
 - **Both blocks**: B3 solo up to `0.6X`, B3 + primaryPair up to `X`, all 5 tubes above `X` (evening only)
 - **Morning caps at 3 tubes** - the secondary pair is never lit before the siesta
 
-The thresholds are exactly the points where the new mask's per-tube power equals X, so every added ballast ignites at its cold-strike floor by construction. Consequence worth knowing: the 1->3 tube add steps the light by `3X - 100` percentage points when X > 33.3 (the single tube is already clamped at 100%). Setting X <= 33 makes that transition continuous - no firmware change needed.
+The thresholds are exactly the points where the new mask's per-tube power equals X, so every added ballast ignites at its cold-strike floor by construction. Consequence worth knowing: the 1->3 tube add steps the light by `3X - 100` percentage points when X > 33.3 (the single tube is already clamped at 100%). Setting X <= 33 makes the un-prepositioned step smaller - no firmware change needed.
 
 Both blocks start and end on **B3 solo** (single Grolux). The warm-pair evening look is a deliberate aesthetic choice for the low-power tails, and it keeps B1/B2 off during the long dim periods.
 
@@ -91,6 +126,7 @@ Both blocks start and end on **B3 solo** (single Grolux). The warm-pair evening 
 - **PWM output is inverted**: Higher `outputVoltage` value means the analog write gets a *lower* value (`255 - outputVoltage`), which maps to higher voltage on the 1-10V circuit.
 - **Transformer pin** (`SWITCH_TRANSFORMER_PIN`, pin 2) powers the 1-10V control circuit. It is activated in `begin()` after a 1-second hardware stabilization delay in `setup()`. It must be on before any ballast switching makes sense.
 - **Voltage feedback** uses a voltage divider on `A2`, reading 0-10V mapped to 0-5V ADC range. The `getFeedbackVoltagePercent()` formula: `(ADC / 1023 * 5.0 * 2.0 - 1.0) * (100.0 / 9.0)` maps the 1-10V range to 0-100%.
+- **Measured actuator range**: duty below 11 reads 0 percent (the output floor is about 0.5 V, below the 1 V offset in the formula) and duty above about 87 clips at 100 percent (ADC saturates at 10 V). The feed-forward mapping keeps the commanded duty inside the linear span by construction.
 - **EEPROM addresses 0-4** are used for settings. Adding new persistent settings must use addresses >= 5.
 - **DS1302 signal line filtering**: All three signal lines (CE, SCLK, I/O) have 220 ohm series resistors to suppress EMI-induced transients from transformer/starter cables. CE has 10k pull-down + 100nF cap on the module. SCLK and I/O have 10k pull-downs to force LOW when ATmega pins float (reset, boot, brownout).
 - **DS1302 power supply**: Fed from Arduino's 3.3V regulator (not 5V) with a 220uF electrolytic on Vcc/GND at the module. Pending: 1N5819 Schottky diode in series on Vcc to block reverse current during power-off, ensuring clean battery switchover (parts on order). The 3.3V regulator filters transformer PSU transients that previously caused DS1302 resets on cold boot.
@@ -110,11 +146,11 @@ Both blocks start and end on **B3 solo** (single Grolux). The warm-pair evening 
 
 `SchedulePhase` in `Schedule.h` carries name, ramp type and power anchors only - no percentages. Power anchors are **system-level** percentages (not per-tube); the Dawn/Awakening start and the Dawn end are derived from the cold-start setting (`0.2X`, `0.3X`), the 40/60/100 anchors are tube-count-derived and fixed. Ballast masks are computed dynamically by `selectOptimalMask()`.
 
-**Ballast transitions.** On addition there is no pre-dim: the current mask is held at its own natural per-tube value and the new tubes strike exactly at X. On removal the switch happens first and the per-tube target follows, which keeps total light continuous through every shed. The pre-switch settle gate measures **error-envelope shrinkage between windows**, never absolute error: the 1-10V feedback line sits behind a capacitor discharge gate, so it ripples forever and the regulator corrects continuously - a "quiet" criterion can never be satisfied. `TRANSITION_SETTLE_WINDOW_MS` must be at least 2x the measured ripple period and is the first constant to calibrate on hardware, ahead of the peak ceiling and the shrink tolerance. `TRANSITION_STABILIZE_TIMEOUT` (60s) remains the hard fallback.
+**Ballast transitions.** The 1-10V line is shared, so at a mask change the light scales with the tube count and the control voltage must be pre-positioned. On an addition the controller drives the control to the new mask's per-tube level (the cold floor X at both joins) and waits for `|error| <= SETTLE_BAND_PCT` continuously for `SETTLE_DWELL_MS` before closing the relay. Consequence: the existing tubes dim first, to 10 percent system at the 1->3 join and to 30 percent at the 3->5 join, for roughly 15-25 s, then the light steps up by the tube-count ratio to exactly the schedule target with no post-switch transient. On a shed the relay opens first and the per-tube target follows. The stays-frozen pre-switch target is what makes the gate meaningful. When no ballast is lit yet, the first strike skips both the pre-position and the post-switch gate: it connects immediately and ramps, since there is no existing light to protect and the unloaded line would charge too slowly. `TRANSITION_SETTLE_TIMEOUT_MS` (90 s) remains the hard fallback and raises the ERROR banner. On a multi-ballast addition the intermediate masks hold the final per-tube level, so consecutive adds do not swing between levels.
 
 ## UI Structure
 
-6 screens navigated by BTN_RIGHT: Info (time + system watts + phase countdown + tube status) -> Date/Time (editable) -> Timer Start/Stop (editable) -> Timezone (toggle) -> Override (ON/OFF + power %) -> ColdStart (strike floor % + derived join thresholds). BTN_SET enters edit mode on screens 1-2, 4 and 5; BTN_RIGHT cycles edit positions; BTN_PLUS/MINUS adjust values with hold-repeat. First button press on a dark screen only wakes the backlight. A `*` next to the time on the Info screen flags a clock that was never verified against the RTC (failed boot quorum or unverified time-set).
+6 screens navigated by BTN_RIGHT: Info (time + system watts + phase countdown + tube status) -> Date/Time (editable) -> Timer Start/Stop (editable) -> Timezone (toggle) -> Override (ON/OFF + power %) -> ColdStart (strike floor % + derived join thresholds). BTN_SET enters edit mode on screens 1-2, 4 and 5; BTN_RIGHT cycles edit positions; BTN_PLUS/MINUS adjust values with hold-repeat. First button press on a dark screen only wakes the backlight. A `*` next to the time on the Info screen flags a clock that was never verified against the RTC (failed boot quorum or unverified time-set). A hardware fault or a transition that hits the 90 s fallback raises a full-screen `!!! ERROR !!!` banner with the reason (`FAULT - RESET`, `TRANS TIMEOUT` or `FAULT+TIMEOUT`), the backlight blinks, and any button press acknowledges it without touching settings or navigation. The Info screen phase field always shows the real phase. The Override screen is an instant manual source: it drives the mask directly (all five tubes or none) and shares the regulator and the fault detector, but not the transition pre-position, because there is no scheduled transition to protect.
 
 ## Dependencies
 
@@ -147,4 +183,4 @@ The DS1302 RTC is vulnerable to power transients from the transformer PSU, and i
 
 ## Fault Detection
 
-If target power > 5% but feedback reads < 1% for 5 consecutive seconds, the system enters `FAULT` state and shuts down all ballasts. The fault is latching - it persists and requires a device reset to clear.
+If target power > 5% but feedback reads < 1% for 5 consecutive seconds, the system enters `FAULT` state and shuts down all ballasts. The fault is latching - it persists and requires a device reset to clear. The detector only runs in `IDLE` and only while the commanded output is above the low-output floor, so a deliberate transition dip cannot latch it. The Override mode runs the same detector and never clears a latched fault.

@@ -13,13 +13,23 @@ public:
     void update(time_t now, const Settings& settings);
 
     float       getCurrentPowerPercent() const;
+    float       getTargetPowerPercent() const;
     float       getSystemWatts() const;
     long        getSecondsToNextPhase() const;
     const char* getCurrentPhaseName() const;
     uint8_t     getActiveBallastMask() const;
     bool        isSystemInFault() const;
     bool        isTransformerOn() const;
+    float       getOutputDutyPercent() const;
+    bool        isTransitionTimedOut() const;
     void        triggerSoftStart();
+
+    enum ErrorFlag : uint8_t {
+        ERROR_NONE = 0,
+        ERROR_FAULT = 1 << 0,
+        ERROR_TRANSITION_TIMEOUT = 1 << 1
+    };
+    uint8_t     getErrorFlags() const;
 
     bool        relaySwitched = false;
     bool        overrideEnabled = false;
@@ -60,7 +70,14 @@ private:
     bool          isFault = false;
     unsigned long faultCheckTimer = 0;
 
-    float       outputPercent = 0.0f; // 0-100%, converted to PWM only at analogWrite
+    // Actual PWM duty 0-100 and the residual trim added to the schedule target
+    float         outputDuty = 0.0f;
+    float         trimPct = 0.0f;
+    unsigned long lastRegulateMs = 0;
+    // Feedback rate, measured over a 200 ms window so the trim can wait for the plant to stop moving
+    float         lastRatePct = 0.0f;
+    unsigned long lastRateMs = 0;
+    float         feedbackRatePctPerSec = 0.0f;
 
     bool          transformerOn = false;
     unsigned long transformerOnTime = 0;
@@ -78,12 +95,14 @@ private:
     long        cachedMorningDuration = 0;
     long        cachedSiestaSeconds = 0;
 
-    // Settle gate: the PWM loop always ripples, so convergence is judged by
-    // peak-to-peak shrinkage between windows, never by absolute error.
-    unsigned long settleWindowStart = 0;
-    float         settleWindowPeak = 0.0f;
-    float         settlePreviousPeak = 0.0f;
-    uint8_t       settleConvergeCount = 0;
+    // Settle gate: the feedback has no periodic ripple, so convergence is a
+    // plain error band held for a dwell time.
+    float         settleTargetPct = 0.0f;
+    bool          settleInBand = false;
+    unsigned long settleInBandSince = 0;
+    bool          transitionTimedOut = false;
+    float         transitionPreSwitchTarget = 0.0f;
+    bool          transitionFromCold = false; // first strike of a sequence skips the post-switch gate
 
     bool          softStartActive = false;
     unsigned long softStartBeginMs = 0;

@@ -30,6 +30,13 @@ public:
         lastActivityTime = millis();
     }
 
+    void setBacklight(bool on) {
+        if (on && !isBacklightOn) lcd.backlight();
+        if (!on && isBacklightOn) lcd.noBacklight();
+        isBacklightOn = on;
+        lastActivityTime = millis();
+    }
+
     void print(uint8_t col, uint8_t row, const char* text) {
         lcd.setCursor(col, row);
         lcd.print(text);

@@ -16,9 +16,10 @@ The schedule uses a **budget protocol**: the seven shaped segments (dawn, sunris
 The **cold-start setting** (menu, default 50%) defines the minimum per-tube power at which a cold tube reliably strikes. It drives the dawn start level and the exact power at which each additional ballast joins, so you can calibrate it to your own tubes instead of reflashing firmware.
 
 The system features:
-- **Seamless Ballast Switching:** Ballast changes are timed on a measured feedback envelope rather than a fixed delay, and the per-tube target follows the new tube count, so total light stays continuous through every ballast shed.
+- **Smooth Ballast Switching:** Before adding a ballast the controller drives the shared 1-10V control down to the level the new tubes must strike at (the cold-start floor) and waits for the feedback to actually settle there, so the relay closes from a known state and there is no overshoot afterwards. The existing tubes dim for roughly 15-25 seconds first, then the light steps up to the scheduled level.
 - **Quadratic Ramps:** "Ease-in" and "ease-out" light changes for more natural and organic dawn/dusk effects.
 - **Fault Detection:** Automatically detects if the 1-10V control circuit fails and safely shuts down the ballasts.
+- **Error Banner:** any hardware fault or ballast-transition timeout shows a full-screen ERROR with its cause, and the backlight blinks until you press any button.
 - **System Power Logic:** The schedule defines the desired **Total System Power** (as a % of all 5 tubes). The controller intelligently calculates the required per-ballast power to achieve this target, with a safety clamp at 100%.
 - **Dynamic Ballast Selection:** The schedule defines only power curves - ballast masks are computed at runtime using the minimum number of tubes needed, with every added ballast igniting exactly at the cold-start floor. This maximizes total tube-hours (tube lifetime).
 - **Daily B1/B2 Rotation:** The "primary pair" (the two-tube stage between the single dawn/dusk tube and full output) alternates daily between B1 and B2, illuminating different aquarium zones on alternating days.
@@ -54,7 +55,7 @@ The example below uses **Start: 10:00** and **Stop: 18:00** with the default col
 | **ZenithD** | 17:28 | 17:40 | 12 min | 5 (All) | 100% -> 40% (linear) | 100% -> 40% |
 | **Dusk** | 17:40 | 18:00 | 20 min | 5 -> 1 (B3) | 40% -> 0% (ease-out)| 40% -> 0% |
 
-Ballast switch moments: 10:18 (1 -> 3 tubes), 12:15 (3 -> 1), 12:18 (1 -> 0), 15:18 (0 -> 1), 15:33 (1 -> 3), 15:39 (3 -> 5), 17:53 (5 -> 3), 17:54 (3 -> 1). Every shed is continuous in light output. The 1 -> 3 addition at 10:18 and 15:33 steps the light by about 1.5x at the default 50% cold-start setting - set the cold-start to 30% or lower to make those transitions fully continuous.
+Ballast switch moments: 10:18 (1 -> 3 tubes), 12:15 (3 -> 1), 12:18 (1 -> 0), 15:18 (0 -> 1), 15:33 (1 -> 3), 15:39 (3 -> 5), 17:53 (5 -> 3), 17:54 (3 -> 1). At every addition the running tubes dim for roughly 15-25 seconds while the control settles at the new strike level, then the light steps up by the tube-count ratio to the scheduled level. At the default 50% cold-start the 1 -> 3 addition dips from 20% to 10% of system power and steps up to 30%, and the 3 -> 5 addition dips from 50% to 30% and steps up to 50%. Sheds happen at low system power, where the tube-count step is small.
 
 *Note: "primary" alternates daily between B1 and B2 based on `(day + month*31) % 2`. Both blocks begin and end on B3 solo (single Grolux): the low-power tails are where color matters more than brightness, and it keeps the pairs off during the long dim periods.*
 

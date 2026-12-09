@@ -16,6 +16,23 @@ public:
         void update() {
 
             ButtonAction action = inputProcessor.getAction();
+            uint8_t errors = lighting.getErrorFlags();
+            if (errors == 0) acknowledgedErrors = 0;
+            if (errors & (uint8_t)~acknowledgedErrors) {
+                display.setBacklight(((millis() / 400) & 1) != 0);
+                if (millis() - lastErrorDraw >= 250) {
+                    drawErrorScreen(errors);
+                    lastErrorDraw = millis();
+                }
+                if (action.button != BTN_NONE) {
+                    acknowledgedErrors = errors;
+                    display.setBacklight(true);
+                    display.recordActivity();
+                    drawCurrentScreen(false);
+                    lastUpdate = millis();
+                }
+                return;
+            }
 
             if (action.button != BTN_NONE) {
 
@@ -94,6 +111,8 @@ public:
         unsigned long lastUpdate;
 
         bool blinkState = false;
+        uint8_t acknowledgedErrors = 0;
+        unsigned long lastErrorDraw = 0;
 
         // Override edit staging - applied only on BTN_SET confirmation
         bool editOverrideEnabled = false;
@@ -514,6 +533,17 @@ public:
             }
 
         }
+
+    void drawErrorScreen(uint8_t errors) {
+        display.print(0, 0, "!!! ERROR !!!");
+        display.print(13, 0, "   ");
+        const char* reason = "TRANS TIMEOUT";
+        if (errors & LightingController::ERROR_FAULT) {
+            reason = (errors & LightingController::ERROR_TRANSITION_TIMEOUT) ? "FAULT+TIMEOUT" : "FAULT - RESET";
+        }
+        display.print(0, 1, reason);
+        display.print(13, 1, "   ");
+    }
 
     void drawCurrentScreen(bool shouldClear) {
         if (shouldClear) {

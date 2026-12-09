@@ -51,26 +51,27 @@ const unsigned long SOFT_START_DURATION_MS = 120000UL; // 2 min ramp on boot/tim
 const unsigned long FAN_COOLDOWN_MS = 300000UL; // 5 minutes cooldown after lights off
 const unsigned long TRANSFORMER_WARMUP_MS = 1500; // 1.5s for 1-10V circuit stabilization
 
-// Transition settle gate - hardware-calibration starting values, tuned on the device.
-// The 1-10V feedback loop always ripples, so convergence is judged by peak-to-peak
-// shrinkage between windows, never by absolute error.
-// TRANSITION_SETTLE_WINDOW_MS must be at least 2x the measured ripple period, or a
-// window can straddle a trough and read as shrinkage. Calibrate this window FIRST on
-// hardware, ahead of the peak ceiling and the shrink tolerance.
-const unsigned long TRANSITION_SETTLE_WINDOW_MS = 500;
-const float TRANSITION_SETTLE_SHRINK_TOLERANCE = 0.5f;
-const float TRANSITION_SETTLE_PEAK_CEILING = 10.0f;
-const uint8_t TRANSITION_SETTLE_CONSECUTIVE_WINDOWS = 2;
+// 1-10V dimming loop, measured on hardware 2026-12-08:
+// feedback percent = 1.320*duty - 14.42, invertible as duty = 10.9 + 0.758*pct.
+// Below duty 11 the feedback reads 0, above duty 87 it clips at 100. The plant is
+// first order with tau about 5 s, monotone, with no periodic ripple.
+const float DUTY_AT_ZERO_PCT   = 10.9f;   // duty that yields 1.0 V, feedback 0 percent
+const float DUTY_PER_PCT       = 0.758f;  // duty points per feedback percent point
+const float TRIM_KI_PER_SEC    = 0.10f;   // integral trim, percent per second per percent of error
+const float TRIM_LIMIT_PCT     = 8.0f;    // trim authority, percent of the 0-100 power scale
+const float TRIM_DEADBAND_PCT  = 0.8f;    // no trim inside this band
+const float TRIM_ACTIVE_BAND_PCT = 8.0f;  // trim integrates only inside this band (anti-windup)
+const float TRIM_RATE_LIMIT_PCT_PER_SEC = 0.5f; // trim integrates only when the feedback moves slower than this
+const float SETTLE_BAND_PCT    = 1.5f;    // convergence band
+const unsigned long SETTLE_DWELL_MS = 2000UL; // time continuously inside the band
+// A cold pre-position at low targets is slow, so 90 s keeps normal operation clear of the fallback.
+const unsigned long TRANSITION_SETTLE_TIMEOUT_MS = 90000UL;
 
 // Lighting Control
 const int ANALOG_READ_RESOLUTION = 1023;
 const int ANALOG_WRITE_RESOLUTION = 255;
 
-// Voltage regulation - proportional controller with clamped step
-// Large errors -> fast corrections; small errors -> fine tuning.
-// At ~200Hz: MAX_VOLTAGE_STEP*200 = 20%/s max; near target (<10% error): proportional, quieter.
-const float VOLTAGE_KP       = 0.01f;  // proportional gain (error% -> step%)
-const float MAX_VOLTAGE_STEP = 0.1f;   // max step per call (% of control range)
+// Voltage regulation
 const float MIN_WARM_PER_TUBE_POWER = 5.0f;    // warm operation minimum per-tube % (stable arc)
 const unsigned long TUBE_WARMUP_MS = 300000UL;  // 5 min for tube arc/gas stabilization
 
