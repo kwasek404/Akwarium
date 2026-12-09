@@ -34,8 +34,9 @@ const int EEPROM_TIMER_STOP_MINUTE_ADDR = 3;
 const int EEPROM_TIMEZONE_ADDR = 4;
 const int EEPROM_COLD_START_ADDR = 5; // 0-4 are taken by the settings above
 
-// Cold-start setting: per-tube arc ignition floor, and the system-% join points
-// for the 1->3 and 3->5 tube masks are derived from it (0.6X and X).
+// Cold-start setting: X is the per-tube strike floor. A new mask joins only once
+// the running mask reaches 100% per tube, floored at max(20, 0.6X) percent system
+// for the 1->3 join and max(60, X) percent system for the 3->5 join.
 const int COLD_START_MIN_PERCENT = 10;
 const int COLD_START_MAX_PERCENT = 60;
 const int COLD_START_STEP_PERCENT = 5;

@@ -526,12 +526,13 @@ bool runReplay() {
     Serial.println(F("#TEST REPLAY"));
     Serial.println(F("#FIELDS window,sec,phase,target,measured,duty,mask"));
 
-    // Window A opens in Sunrise 17 minutes after the 08:00 start. Window B opens
-    // at 15:25:00, five minutes before the 3->5 tube join (15:29:53 on the
-    // default 08:00-20:00 schedule), so the 360 s run brackets the join.
+    // Window A opens in Sunrise at 08:16:00, 160 s before the 1->3 tube join
+    // (08:18:40 on the default 08:00-20:00 schedule at the default cold floor), so
+    // the 360 s run brackets the pre-position dip and the switch. Window B opens at
+    // 15:30:00, 153 s before the 3->5 tube join (15:32:33) for the same reason.
     // 1:1 pacing keeps the day 1:1 with the timer domain.
-    if (!runReplayWindow('A', 7L * 3600L, 8L * 3600L + 17L * 60L)) return false;
-    if (!runReplayWindow('B', 15L * 3600L, 15L * 3600L + 25L * 60L)) return false;
+    if (!runReplayWindow('A', 7L * 3600L, 8L * 3600L + 16L * 60L)) return false;
+    if (!runReplayWindow('B', 15L * 3600L, 15L * 3600L + 30L * 60L)) return false;
 
     Serial.println(F("END,REPLAY"));
 

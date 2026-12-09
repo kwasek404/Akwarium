@@ -645,8 +645,11 @@ public:
         int value = (editMode == EditMode::COLD_START) ? editColdStart : settings.coldStartPercent;
         snprintf(buffer, sizeof(buffer), "ColdStart: %3d%%", value);
         display.print(0, 0, buffer);
-        // 1->3 tube join at 0.6 of the floor, 3->5 tube join at the floor itself
-        snprintf(buffer, sizeof(buffer), "Join %2d/%2d%% sys", value * 6 / 10, value);
+        // Joins follow the 100% rule, floored so a joining tube never strikes below
+        // the cold floor: 1->3 at max(20, 0.6X), 3->5 at max(60, X).
+        int join13 = max(20, value * 6 / 10);
+        int join35 = max(60, value);
+        snprintf(buffer, sizeof(buffer), "Join %2d/%2d%% sys", join13, join35);
         display.print(0, 1, buffer);
     }
 };

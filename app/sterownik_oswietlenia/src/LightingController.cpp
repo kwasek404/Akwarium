@@ -207,14 +207,17 @@ bool LightingController::tubesAreWarm() const {
 uint8_t LightingController::selectOptimalMask(float systemPower, bool isMorning, float coldStartPercent) const {
     if (systemPower <= 0.0f) return 0;
 
-    // Join points are derived from the cold-start setting X: the 1->3 tube join
-    // sits at 0.6X because the 3-tube mask then needs exactly X per tube, so a
-    // joining tube strikes at the cold floor. The 3->5 join sits at X for the
-    // same reason. Morning caps at 3 tubes.
-    if (systemPower <= 0.6f * coldStartPercent) {
+    // A mask joins only once the running mask has reached 100% per tube, so the added
+    // tubes take over a saturated load instead of starting at a level that would
+    // double the light. The floor keeps the new mask's per-tube level at or above the
+    // cold-start setting X, because a tube that joins below X does not strike:
+    // 1->3 at max(20, 0.6X) percent system, 3->5 at max(60, X). Morning caps at 3.
+    const float join13 = max(20.0f, 0.6f * coldStartPercent);
+    const float join35 = max(60.0f, coldStartPercent);
+    if (systemPower <= join13) {
         return BALLAST_3;
     }
-    if (systemPower <= coldStartPercent) {
+    if (systemPower <= join35) {
         return BALLAST_3 | primaryPair;
     }
     if (isMorning) {
@@ -224,9 +227,8 @@ uint8_t LightingController::selectOptimalMask(float systemPower, bool isMorning,
 }
 
 // The pre-switch target is the current mask's own natural per-tube level, so the
-// total light stays continuous through a shed. On addition the new tubes strike
-// right at the cold floor: the mask change happens at the threshold where the new
-// mask's per-tube level equals it.
+// total light stays continuous through a shed. On addition the target is the new
+// mask's per-tube level, which the join rule holds at or above the cold floor.
 float LightingController::currentMaskTargetPower() const {
     int currentTubes = countTubesInMask(currentBallastMask);
     if (currentTubes == 0) return 0.0f;
@@ -413,7 +415,7 @@ void LightingController::manageTransitions() {
         case TransitionState::START_TRANSITION: {
             // On addition the new mask's per-tube level is lower than the current one,
             // so the control voltage is driven down and the running tubes dim before
-            // the new ones strike at the cold floor. A shed holds the current level.
+            // the new ones strike at or above the cold floor. A shed holds the current level.
             bool adding = countTubesInMask(scheduleTargetBallastMask) > countTubesInMask(currentBallastMask);
             transitionPreSwitchTarget = adding ? scheduleTargetPower : currentMaskTargetPower();
             targetPowerPercent = transitionPreSwitchTarget;
